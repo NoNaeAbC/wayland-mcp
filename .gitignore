@@ -17,4 +17,6 @@
 /BUG_REPORT_*.md
 /USABILITY_REPORT_*.md
 /wayland-mcp-usability-assessment.md
+/docs/implementation-status.md
 /docs/visual-program-design.txt
+/docs/xwayland-status.md
