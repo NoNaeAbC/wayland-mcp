@@ -121,8 +121,8 @@ impl Host {
             };
             slot.in_use = false;
             self.slot_released.notify_all();
-            // A decoded copy releases only its local slot. The application
-            // buffer was released on the source host after the GPU read.
+            // This release covers the display copy. The source tracks its
+            // own DMA-BUF attachments independently.
             return Ok(false);
         }
         if interface == "wl_shm" && opcode == 0 {

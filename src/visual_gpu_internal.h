@@ -132,6 +132,7 @@ struct Context : visual::Non_Copyable {
 	VkPipeline                       _video_pipeline{};
 	VkPipeline                       _preview_pipeline{};
 	VkDeviceSize                     _host_pointer_alignment{};
+	bool                             _borrowed_device{};
 	std::shared_ptr<void>             _snapshot_converter;
 	~Context() {
 		if (_device) {
@@ -142,7 +143,7 @@ struct Context : visual::Non_Copyable {
 			vkDestroyPipeline(_device, _pipeline, nullptr);
 			vkDestroyPipelineLayout(_device, _pipeline_layout, nullptr);
 			vkDestroyDescriptorSetLayout(_device, _layout, nullptr);
-			vkDestroyDevice(_device, nullptr);
+			if (!_borrowed_device) { vkDestroyDevice(_device, nullptr); }
 		}
 	}
 	[[nodiscard]] visual::Result<uint32_t> memory_type(uint32_t bits, VkMemoryPropertyFlags flags) {
@@ -320,6 +321,20 @@ struct Context : visual::Non_Copyable {
 		};
 		VISUAL_TRY(vk_status(vkCreateDevice(_physical, &di, nullptr, &_device), "vkCreateDevice"));
 		vkGetDeviceQueue(_device, _family, 0, &_queue);
+		return init_pipelines();
+	}
+
+	[[nodiscard]] visual::Status borrow_device(VkPhysicalDevice physical, VkDevice device, VkQueue queue, uint32_t family) {
+		_physical = physical;
+		_device = device;
+		_queue = queue;
+		_family = family;
+		_borrowed_device = true;
+		vkGetPhysicalDeviceMemoryProperties(physical, &_memory);
+		return init_pipelines();
+	}
+
+	[[nodiscard]] visual::Status init_pipelines() {
 		std::array<VkDescriptorSetLayoutBinding, 6> bindings{};
 		for (uint32_t i = 0; i < 6; i++) {
 			bindings[i] = {
@@ -404,18 +419,20 @@ struct Buffer : visual::Non_Copyable {
 		vkFreeMemory(_c->_device, _memory, nullptr);
 	}
 	[[nodiscard]] visual::Status init(Context *ctx, VkDeviceSize bytes, VkBufferUsageFlags usage, bool host = false,
-									 VkMemoryPropertyFlags preferred = 0) {
+									 VkMemoryPropertyFlags preferred = 0, uint32_t shared_family = VK_QUEUE_FAMILY_IGNORED) {
 		_c                          = ctx;
 		_size                       = bytes;
+		const auto sharing = shared_family != VK_QUEUE_FAMILY_IGNORED && shared_family != _c->_family;
+		const std::array families{_c->_family, shared_family};
 		VkBufferCreateInfo const bi = {
 				.sType                 = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
 				.pNext                 = {},
 				.flags                 = {},
 				.size                  = bytes,
 				.usage                 = usage,
-				.sharingMode           = {},
-				.queueFamilyIndexCount = {},
-				.pQueueFamilyIndices   = {},
+				.sharingMode           = sharing ? VK_SHARING_MODE_CONCURRENT : VK_SHARING_MODE_EXCLUSIVE,
+				.queueFamilyIndexCount = sharing ? 2u : 0u,
+				.pQueueFamilyIndices   = sharing ? families.data() : nullptr,
 		};
 		VISUAL_TRY(vk_status(vkCreateBuffer(_c->_device, &bi, nullptr, &_buffer), "create buffer"));
 		VkMemoryRequirements req{};
@@ -862,21 +879,31 @@ struct Program : visual::Non_Copyable {
 		double wait_ms{};
 	};
 
-	[[nodiscard]] visual::Status submit_wait(bool producer, Submission_Timing *timing = nullptr) {
+	[[nodiscard]] visual::Status submit_wait(bool producer, Submission_Timing *timing = nullptr,
+											 VkSemaphore signal = VK_NULL_HANDLE, std::uint64_t signal_value = 0) {
 		using Clock = std::chrono::steady_clock;
 		const auto before_finish = timing ? Clock::now() : Clock::time_point{};
 		VISUAL_TRY(vk_status(vkEndCommandBuffer(_cmd), "end commands"));
 		VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+		const std::uint64_t producer_value = 0;
+		const VkTimelineSemaphoreSubmitInfo timeline{
+			.sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO,
+			.pNext = nullptr,
+			.waitSemaphoreValueCount = producer ? 1u : 0u,
+			.pWaitSemaphoreValues = producer ? &producer_value : nullptr,
+			.signalSemaphoreValueCount = 1,
+			.pSignalSemaphoreValues = &signal_value,
+		};
 		VkSubmitInfo const   submit     = {
 				.sType                = VK_STRUCTURE_TYPE_SUBMIT_INFO,
-				.pNext                = {},
+				.pNext                = signal ? &timeline : nullptr,
 				.waitSemaphoreCount   = producer ? 1u : 0u,
 				.pWaitSemaphores      = producer ? &_acquire : nullptr,
 				.pWaitDstStageMask    = producer ? &wait_stage : nullptr,
 				.commandBufferCount   = 1,
 				.pCommandBuffers      = &_cmd,
-				.signalSemaphoreCount = {},
-				.pSignalSemaphores    = {},
+				.signalSemaphoreCount = signal ? 1u : 0u,
+				.pSignalSemaphores    = signal ? &signal : nullptr,
 		};
 		const auto before_submit = timing ? Clock::now() : Clock::time_point{};
 		VISUAL_TRY(vk_status(vkQueueSubmit(_c->_queue, 1, &submit, _fence), "submit visual work"));

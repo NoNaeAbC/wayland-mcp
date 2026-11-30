@@ -1,6 +1,7 @@
 #include "ssh_video.h"
 #include "h265/encoder.hpp"
 #include "h265/frame_vaapi.hpp"
+#include "h265/vulkan_video.hpp"
 #include "video_editor/h265/api.hpp"
 #include "ssh_video_spirv.h"
 #include "ssh_preview_spirv.h"
@@ -49,6 +50,7 @@ namespace {
 	constexpr std::uint32_t WITH_ALPHA = 2;
 	constexpr std::uint32_t ALPHA_PICTURE = 4;
 	constexpr std::uint32_t PREDICTIVE_PLAN = 64;
+	constexpr std::uint32_t VULKAN_STREAM_PLAN = 128;
 	constexpr std::uint32_t ALPHA_ONLY = 1024;
 	constexpr std::uint32_t RGB_OUTPUT = 2048;
 	constexpr std::uint32_t IDENTITY_SDR = 4096;
@@ -402,6 +404,8 @@ namespace {
 			const Imported *_planar_output{};
 			const Buffer *_buffer_output{};
 			const Buffer *_alpha_history{};
+			VkSemaphore _input_ready{};
+			std::uint64_t _ready_value{};
 		};
 
 		Context *context;
@@ -592,7 +596,7 @@ namespace {
 						std::span(copies).first(config.chroma == 420 ? 2 : 1));
 				}
 			}
-			if (source._buffer_output || (config.mode & (ALPHA_ONLY | COLLECT_ALPHA)) != 0) {
+			if ((source._buffer_output && !source._input_ready) || (config.mode & (ALPHA_ONLY | COLLECT_ALPHA)) != 0) {
 				submission.barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
 					VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT);
 			}
@@ -600,7 +604,8 @@ namespace {
 			static const bool trace = std::getenv("WAYLAND_MCP_TRACE_TIMING") != nullptr;
 			const auto submitted = trace ? Clock::now() : Clock::time_point{};
 			Program::Submission_Timing timing{};
-			VISUAL_TRY(submission.submit_wait(source._wait_for_producer, trace ? &timing : nullptr));
+			VISUAL_TRY(submission.submit_wait(source._wait_for_producer, trace ? &timing : nullptr,
+				source._input_ready, source._ready_value));
 			if (trace) {
 				using Milliseconds = std::chrono::duration<double, std::milli>;
 				std::fprintf(stderr, "SSH convert %s %ux%u fence_ms=%.3f finish_ms=%.3f submit_ms=%.3f wait_ms=%.3f\n",
@@ -964,10 +969,39 @@ namespace {
 		std::optional<std::uint32_t> previous_poc;
 		std::unique_ptr<hevc::H265_Encode_Context> context;
 		hevc::encoder::Va_Encode_Context *va_context{};
+		hevc::vulkan_video::Stream_Encoder *_vulkan_context{};
 		bool prepared_source{};
 		std::unique_ptr<Va_Processor> processor;
 		bool tried_processor{};
+		std::unique_ptr<Device_Converter> _vulkan_converter{};
+		std::unique_ptr<Buffer> _vulkan_input{};
+		std::uint64_t _vulkan_ready_value{};
 
+		[[nodiscard]] visual::Status init_vulkan() {
+			auto native = hevc::vulkan_video::create_stream_encoder(device.c_str(), layout, {
+				._frame_rate = _rate._frame_rate,
+				._target_bitrate = _rate._target_bitrate,
+				._automatic_bitrate = _rate._automatic_bitrate != 0,
+				._gop_length = GROUP_LENGTH,
+			});
+			if (!native) { return std::unexpected(native.error().message_); }
+			const auto handles = (*native)->compute_device();
+			struct stat node{};
+			if (stat(device.c_str(), &node) != 0) { return std::unexpected("could not identify Vulkan capture device"); }
+			auto converter = std::make_unique<Device_Converter>(node.st_rdev);
+			VISUAL_TRY(converter->context.borrow_device(handles._physical, handles._device, handles._queue, handles._family));
+			converter->converter = std::make_unique<Video_Converter>(&converter->context);
+			VISUAL_TRY(converter->converter->init());
+			auto input = std::make_unique<Buffer>();
+			const auto bytes = VkDeviceSize{layout.width} * layout.height * (layout.depth == 10 ? 2 : 1) * 3 / 2;
+			VISUAL_TRY(input->init(&converter->context, bytes,
+				VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT, false, 0, handles._encode_family));
+			_vulkan_context = native->get();
+			context = std::move(*native);
+			_vulkan_converter = std::move(converter);
+			_vulkan_input = std::move(input);
+			return {};
+		}
 
 		[[nodiscard]] visual::Status init_vaapi(bool alpha) {
 			const auto snapshot = hevc::encoder::query_encode_plan_restrictions(device);
@@ -1127,7 +1161,7 @@ namespace {
 	}
 
 	visual::Status prepare_encoder(const char *device, hevc::Frame_Layout layout, bool scc, bool alpha, bool predictive,
-								   const Video_Rate *requested_rate, Video_Stream &stream) {
+								   const Video_Rate *requested_rate, Video_Stream &stream, bool allow_vulkan = false) {
 		const auto rate = requested_rate ? *requested_rate : Video_Rate{
 			._mode = Video_Rate_Mode::Fixed_Qp, ._frame_rate = 60, ._target_bitrate = 0, ._quality = 0,
 			._automatic_bitrate = 0,
@@ -1135,7 +1169,7 @@ namespace {
 		auto &cache = stream.encoders[alpha];
 		const auto matches = [&](const std::unique_ptr<Encoder> &encoder) {
 			return encoder && encoder->device == device && encoder->layout == layout && encoder->scc == scc &&
-				   encoder->predictive == predictive && encoder->_rate == rate;
+				   encoder->predictive == predictive && encoder->_rate == rate && (allow_vulkan || !encoder->_vulkan_context);
 		};
 		if (matches(cache.front())) { return {}; }
 		if (matches(cache.back())) {
@@ -1146,7 +1180,11 @@ namespace {
 			.device = device, .layout = layout, .scc = scc, ._rate = rate,
 			.predictive = predictive, .previous_poc = std::nullopt, .context = {}, .processor = {},
 		});
-		VISUAL_TRY(encoder->init_vaapi(alpha));
+		const auto va = encoder->init_vaapi(alpha);
+		if (!va) {
+			if (!allow_vulkan || alpha || scc || !predictive || rate._mode != Video_Rate_Mode::Vbr) { return va; }
+			VISUAL_TRY(encoder->init_vulkan());
+		}
 		if (cache.front()) {
 			cache.back() = std::move(cache.front());
 		}
@@ -1169,9 +1207,13 @@ namespace {
 		const auto alpha_layout = alpha_layout_for(layout);
 		VISUAL_TRY(gpu.va_color.prepare(gpu.context, color, layout, false));
 		if (alpha) { VISUAL_TRY(gpu.va_alpha.prepare(gpu.context, *alpha, alpha_layout, true)); }
-		if (vaSyncSurface(color.display, color.surface) != VA_STATUS_SUCCESS ||
-			(alpha && vaSyncSurface(alpha->display, alpha->surface) != VA_STATUS_SUCCESS)) {
-			return std::unexpected("VA-API decode did not complete successfully");
+		const auto status = vaSyncSurface(color.display, color.surface);
+		if (status != VA_STATUS_SUCCESS) { return std::unexpected(std::string("synchronize VA color decode: ") + vaErrorStr(status)); }
+		if (alpha) {
+			const auto alpha_status = vaSyncSurface(alpha->display, alpha->surface);
+			if (alpha_status != VA_STATUS_SUCCESS) {
+				return std::unexpected(std::string("synchronize VA alpha decode: ") + vaErrorStr(alpha_status));
+			}
 		}
 		auto &commands = gpu.converter->commands;
 		VISUAL_TRY(commands.begin_commands());
@@ -1213,11 +1255,15 @@ extern "C" void ssh_video_drop_converter(void *pointer) {
 }
 
 extern "C" std::uint32_t ssh_video_encode_formats(const char *device, const hevc::Frame_Format *formats,
-												 std::uint32_t count, Video_Rate_Mode rate) {
-	const auto snapshot = hevc::encoder::query_encode_plan_restrictions(device);
+												 std::uint32_t count, Video_Rate_Mode rate, bool allow_vulkan) {
 	if (count > 16) { return 0; }
 	std::uint32_t supported = 0;
-	if (!snapshot) { return 0; }
+	if (allow_vulkan && rate == Video_Rate_Mode::Vbr) {
+		const auto vulkan = hevc::vulkan_video::stream_formats(device, std::span(formats, count));
+		supported = (vulkan << 16u) | vulkan;
+	}
+	const auto snapshot = hevc::encoder::query_encode_plan_restrictions(device);
+	if (!snapshot) { return supported; }
 	for (std::uint32_t i = 0; i < count; ++i) {
 		for (const auto &mode : snapshot->modes_) {
 			if (!can_encode(mode.public_, formats[i], rate)) { continue; }
@@ -1238,8 +1284,14 @@ extern "C" std::uint32_t ssh_video_decode_formats(const char *device, const hevc
 
 extern "C" int ssh_video_prepare_encoder(const char *device, const Video_Options *options, bool scc,
 										 const Video_Rate *rate, char *error, void *stream) {
-	return ffi_status(prepare_encoder(device, layout_for(*options), scc, (options->mode & ALPHA_PICTURE) != 0,
-									  (options->mode & PREDICTIVE_PLAN) != 0, rate, stream_state(stream)), error);
+	const auto prepare = [&]() -> visual::Result<int> {
+		auto &state = stream_state(stream);
+		const bool alpha = (options->mode & ALPHA_PICTURE) != 0;
+		VISUAL_TRY(prepare_encoder(device, layout_for(*options), scc, alpha,
+			(options->mode & PREDICTIVE_PLAN) != 0, rate, state, (options->mode & VULKAN_STREAM_PLAN) != 0));
+		return state.encoders[alpha].front()->_vulkan_context ? 1 : 0;
+	};
+	return ffi_result(prepare(), error);
 }
 
 extern "C" std::uint32_t ssh_video_capture_modifiers(const char *device, std::uint32_t format,
@@ -1324,16 +1376,18 @@ extern "C" int ssh_video_convert_buffer(const Video_Options *options, const Vide
 		const Video_Encode_Target *target, char *error) {
 	const auto convert = [&]() -> visual::Result<int> {
 		if ((!shm && !plane) || (shm && plane)) { return std::unexpected("expected exactly one GPU source"); }
-		const auto selected = device_converter(target->_device);
-		if (!selected) { return std::unexpected(selected.error()); }
-		auto &gpu = **selected;
 		auto &stream = stream_state(target->_stream);
 		auto config = *options;
 		auto &color_encoder = stream.encoders[false].front();
 		auto &alpha_encoder = stream.encoders[true].front();
-		if (!color_encoder || !color_encoder->va_context || (target->_with_alpha && (!alpha_encoder || !alpha_encoder->va_context))) {
-			return std::unexpected("GPU-only capture requires prepared VA-API encoders");
+		if (!color_encoder || (!color_encoder->va_context && !color_encoder->_vulkan_context) ||
+			(target->_with_alpha && (!alpha_encoder || !alpha_encoder->va_context))) {
+			return std::unexpected("GPU-only capture requires prepared encoders");
 		}
+		auto *vulkan = color_encoder->_vulkan_context;
+		const auto selected = vulkan ? visual::Result<Device_Converter *>(color_encoder->_vulkan_converter.get()) : device_converter(target->_device);
+		if (!selected) { return std::unexpected(selected.error()); }
+		auto &gpu = **selected;
 		const auto profile = color ? *color : default_visual_color(2);
 		if ((config.format != DRM_FORMAT_XBGR16161616F && config.format != DRM_FORMAT_ABGR16161616F) &&
 			(profile._transfer == 9 || profile._transfer == 14) &&
@@ -1341,9 +1395,11 @@ extern "C" int ssh_video_convert_buffer(const Video_Options *options, const Vide
 			config.exposure == 1.0f && config.background == 0 && (config.mode & WITH_ALPHA) == 0) {
 			config.mode |= IDENTITY_SDR;
 		}
-		// iHD VPP can silently misread the integrated Tile 4 CCS layout.
-		// The Vulkan import path honors this modifier.
-		if (plane && plane->_modifier != I915_FORMAT_MOD_4_TILED_LNL_CCS &&
+		// iHD VPP can misread Tile 4 CCS. It also swaps red and blue for
+		// NVIDIA block-linear XBGR8888, even after a copy to linear storage.
+		const bool use_vpp_layout = plane && plane->_modifier != I915_FORMAT_MOD_4_TILED_LNL_CCS &&
+			(config.format != DRM_FORMAT_XBGR8888 || !fourcc_mod_is_vendor(target->_producer_modifier, NVIDIA));
+		if (!vulkan && use_vpp_layout &&
 			(config.mode & IDENTITY_SDR) != 0 && !target->_with_alpha &&
 			!((config.width | config.height) & 1U) && (config.format == DRM_FORMAT_XRGB8888 ||
 				config.format == DRM_FORMAT_XBGR8888 || config.format == DRM_FORMAT_XRGB2101010 ||
@@ -1379,6 +1435,18 @@ extern "C" int ssh_video_convert_buffer(const Video_Options *options, const Vide
 			}
 		}
 		const auto write = [&](const Buffer &input, Program *submission, bool producer) -> visual::Result<int> {
+			if (vulkan) {
+				VISUAL_TRY(gpu.converter->convert(input, config, profile, {
+					._commands = submission, ._wait_for_producer = producer, ._buffer_output = color_encoder->_vulkan_input.get(),
+					._input_ready = vulkan->input_ready(),
+					._ready_value = ++color_encoder->_vulkan_ready_value,
+				}));
+				color_encoder->prepared_source = true;
+				if (std::getenv("WAYLAND_MCP_TRACE_TIMING")) {
+					std::fprintf(stderr, "SSH Vulkan Video GPU input %ux%u on %s\n", config.width, config.height, target->_device);
+				}
+				return 0;
+			}
 			const auto prepare = [&](Encoder &encoder, Video_Options output, Program *commands, bool wait,
 				const Buffer *history = nullptr) -> visual::Status {
 				auto surface = encoder.va_context->prepare_input();
@@ -1523,7 +1591,8 @@ extern "C" void *ssh_video_encode(const char *device, const Video_Options *optio
 		error_copy(error, "invalid predictive H.265 encoding parameters");
 		return nullptr;
 	}
-	const auto status = prepare_encoder(device, layout, scc, alpha, predictive, rate, state);
+	const auto status = prepare_encoder(device, layout, scc, alpha, predictive, rate, state,
+		cached_encoder && cached_encoder->_vulkan_context);
 	if (!status) {
 		error_copy(error, status.error());
 		return nullptr;
@@ -1544,10 +1613,13 @@ extern "C" void *ssh_video_encode(const char *device, const Video_Options *optio
 		.read_reconstruction_ = false,
 	};
 	if (!std::exchange(cached_encoder->prepared_source, false)) {
-		error_copy(error, "missing corresponding prepared VA picture");
+		error_copy(error, "missing corresponding prepared GPU picture");
 		return nullptr;
 	}
-	auto encoded = cached_encoder->va_context->encode_prepared(picture);
+	auto encoded = cached_encoder->_vulkan_context ?
+		cached_encoder->_vulkan_context->encode_buffer(cached_encoder->_vulkan_input->_buffer,
+			cached_encoder->_vulkan_ready_value, picture) :
+		cached_encoder->va_context->encode_prepared(picture);
 	if (!encoded) {
 		error_copy(error, encoded.error().message_);
 		cached_encoder.reset();

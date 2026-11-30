@@ -1,5 +1,5 @@
 use super::{End, io_error};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
 const NANOS_PER_SECOND: u64 = 1_000_000_000;
@@ -11,6 +11,154 @@ const ZERO_COPY: u32 = 0x8;
 // overlap. Outstanding callbacks are still retired by the real compositor.
 const FRAME_LEAD: usize = 5;
 const RECENT_COMPOSITOR_CALLBACK: Duration = Duration::from_millis(100);
+
+#[derive(Default)]
+pub(super) struct PresentationGroups {
+    subsurfaces: HashMap<u32, Subsurface>,
+    cached_updates: HashSet<u32>,
+}
+
+struct Subsurface {
+    role: u32,
+    parent: u32,
+    synchronized: bool,
+}
+
+impl PresentationGroups {
+    pub(super) fn create(&mut self, role: u32, surface: u32, parent: u32) {
+        self.subsurfaces.insert(
+            surface,
+            Subsurface {
+                role,
+                parent,
+                synchronized: true,
+            },
+        );
+    }
+
+    pub(super) fn sync(&mut self, role: u32, synchronized: bool) -> Option<u32> {
+        let (&surface, subsurface) = self
+            .subsurfaces
+            .iter_mut()
+            .find(|(_, link)| link.role == role)?;
+        subsurface.synchronized = synchronized;
+        (!synchronized)
+            .then(|| self.commit(surface, false))
+            .flatten()
+    }
+
+    pub(super) fn destroy_role(&mut self, role: u32) -> Option<u32> {
+        let (&surface, _) = self
+            .subsurfaces
+            .iter()
+            .find(|(_, link)| link.role == role)?;
+        self.subsurfaces.remove(&surface);
+        self.cached_updates.remove(&surface);
+        Some(surface)
+    }
+
+    pub(super) fn destroy_surface(&mut self, surface: u32) {
+        self.subsurfaces
+            .retain(|&child, link| child != surface && link.parent != surface);
+        self.cached_updates.remove(&surface);
+    }
+
+    fn latch(subsurfaces: &HashMap<u32, Subsurface>, mut surface: u32) -> u32 {
+        let mut latch = surface;
+        // An ancestor in synchronized mode also governs desynchronized descendants.
+        for _ in 0..subsurfaces.len() {
+            let Some(link) = subsurfaces.get(&surface) else {
+                break;
+            };
+            surface = link.parent;
+            if link.synchronized {
+                latch = surface;
+            }
+        }
+        latch
+    }
+
+    pub(super) fn latch_for(&self, surface: u32) -> u32 {
+        Self::latch(&self.subsurfaces, surface)
+    }
+
+    pub(super) fn commit(&mut self, surface: u32, updates_buffer: bool) -> Option<u32> {
+        let latch = self.latch_for(surface);
+        if latch != surface {
+            if updates_buffer {
+                self.cached_updates.insert(surface);
+            }
+            return None;
+        }
+        let pending = self.cached_updates.len();
+        self.cached_updates
+            .retain(|&child| Self::latch(&self.subsurfaces, child) != surface);
+        (updates_buffer || self.cached_updates.len() < pending).then_some(surface)
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Feedback {
+    pending: HashMap<u32, Vec<u32>>,
+    skipped_groups: HashSet<u32>,
+    discarded: HashSet<u32>,
+}
+
+impl Feedback {
+    pub(super) fn request(&mut self, surface: u32, feedback: u32) {
+        self.pending.entry(surface).or_default().push(feedback);
+    }
+
+    pub(super) fn commit(
+        &mut self,
+        surface: u32,
+        latch: u32,
+        skipped: bool,
+        latches_picture: bool,
+    ) {
+        if skipped && surface != latch {
+            self.skipped_groups.insert(latch);
+        }
+        let skipped_child = surface == latch && self.skipped_groups.remove(&surface);
+        let skipped = skipped || (skipped_child && !latches_picture);
+        if let Some(pending) = self.pending.remove(&surface)
+            && skipped
+        {
+            self.discarded.extend(pending);
+        }
+    }
+
+    pub(super) fn discarded(&self, id: u32) -> bool {
+        self.discarded.contains(&id)
+    }
+
+    pub(super) fn finish(&mut self, id: u32) -> bool {
+        self.discarded.remove(&id)
+    }
+
+    pub(super) fn destroy_surface(&mut self, id: u32) {
+        self.pending.remove(&id);
+        self.skipped_groups.remove(&id);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn skipped_child_does_not_supersede_a_presented_parent_commit() {
+    let mut feedback = Feedback::default();
+    feedback.request(2, 31);
+    feedback.commit(2, 2, false, true);
+    feedback.request(3, 32);
+    feedback.commit(3, 2, true, false);
+    feedback.request(2, 33);
+    feedback.commit(2, 2, false, false);
+    feedback.request(2, 34);
+    feedback.commit(2, 2, false, true);
+    assert!(!feedback.discarded(31));
+    assert!(feedback.discarded(32));
+    assert!(feedback.discarded(33));
+    assert!(!feedback.discarded(34));
+}
 
 #[derive(Default)]
 pub(super) struct Frames {

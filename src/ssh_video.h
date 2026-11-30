@@ -39,6 +39,7 @@ struct Video_Rate {
 struct Video_Encode_Target {
 	const char *_device;
 	void *_stream;
+	std::uint64_t _producer_modifier;
 	bool _with_alpha;
 	bool _compare_alpha;
 };
@@ -64,8 +65,9 @@ void *ssh_video_create_converter(const char *device);
 void ssh_video_take_converter(void *);
 void ssh_video_drop_converter(void *);
 std::uint32_t ssh_video_encode_formats(const char *device, const video_editor::h265::Frame_Format *,
-									 std::uint32_t count, Video_Rate_Mode mode);
+									 std::uint32_t count, Video_Rate_Mode mode, bool allow_vulkan);
 std::uint32_t ssh_video_decode_formats(const char *device, const video_editor::h265::Frame_Format *, std::uint32_t count);
+// Returns 0 for VA-API, 1 for Vulkan Video, or -1 on failure.
 int ssh_video_prepare_encoder(const char *device, const Video_Options *, bool scc, const Video_Rate *, char *error, void *stream);
 std::uint32_t ssh_video_capture_modifiers(const char *device, std::uint32_t format,
 										 std::uint64_t *modifiers, std::uint32_t capacity);

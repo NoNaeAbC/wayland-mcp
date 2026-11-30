@@ -1,10 +1,11 @@
-use crate::gui_backend_wayland::bridge::{self, End, Endpoint, VideoSettings};
+use crate::gui_backend_wayland::bridge::{self, End, Endpoint, overlay::Overlay};
 use crate::gui_color::ColorDescription;
 use crate::ssh_transport::{quote, stage_executable};
-use crate::ssh_video;
+use crate::ssh_video::{self, VideoSettings};
 use std::ffi::OsString;
 use std::io::{self, IsTerminal};
 use std::net::Shutdown;
+use std::num::NonZeroU16;
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::os::unix::net::UnixStream as StdUnixStream;
 use std::path::{Path, PathBuf};
@@ -27,6 +28,9 @@ struct LaunchOptions {
     local_control: Option<PathBuf>,
     remote_gpu: OsString,
     display_gpu: Option<String>,
+    max_fps: Option<NonZeroU16>,
+    overlay_display: Option<PathBuf>,
+    debug_overlay: bool,
     shell: Vec<OsString>,
 }
 
@@ -58,6 +62,9 @@ impl ConsoleBridge {
     pub(crate) async fn connect(
         host: &str,
         display: String,
+        compositor_path: PathBuf,
+        max_fps: Option<NonZeroU16>,
+        debug_overlay: bool,
     ) -> Result<(Self, ApplicationEnvironment), String> {
         let login_part = |part: &str| {
             !part.is_empty()
@@ -83,6 +90,9 @@ impl ConsoleBridge {
         let options = LaunchOptions {
             destination: host.into(),
             local_display: Some(display.into()),
+            max_fps,
+            overlay_display: Some(compositor_path),
+            debug_overlay,
             ..Default::default()
         };
         let mut session = Self {
@@ -151,6 +161,10 @@ pub(crate) async fn run(mut args: impl Iterator<Item = OsString>) -> Result<(), 
             options.shell.extend(args);
             break;
         }
+        if flag == "--debug-overlay" {
+            options.debug_overlay = true;
+            continue;
+        }
         let value = args
             .next()
             .ok_or_else(|| format!("{} requires a value", flag.to_string_lossy()))?;
@@ -160,6 +174,13 @@ pub(crate) async fn run(mut args: impl Iterator<Item = OsString>) -> Result<(), 
             Some("--local-control") => options.local_control = Some(PathBuf::from(value)),
             Some("--remote-gpu") => options.remote_gpu = value,
             Some("--display-gpu") => options.display_gpu = Some(string(value)?),
+            Some("--max-fps") => {
+                options.max_fps = Some(
+                    string(value)?
+                        .parse()
+                        .map_err(|_| "--max-fps requires an integer between 1 and 65535")?,
+                );
+            }
             _ => {
                 return Err(format!(
                     "unknown SSH Wayland option {}",
@@ -182,10 +203,15 @@ async fn launch(
         local_control,
         remote_gpu,
         display_gpu,
+        max_fps,
+        overlay_display,
+        debug_overlay,
         shell,
     } = options;
     let console = ready.is_some();
     let display = resolve_display(local_display)?;
+    let overlay_display = overlay_display.unwrap_or_else(|| display.clone());
+    let overlay = Arc::new(Overlay::new(debug_overlay));
     let prepare_decoder = async {
         let decoders = tokio::task::spawn_blocking(ssh_video::local_decoders)
             .await
@@ -201,7 +227,8 @@ async fn launch(
             promote_shm: console,
             warmup: ssh_video::ConverterWarmup::start(&display_gpu),
             gpu: Some(display_gpu),
-            video: default_video()?,
+            video: default_video(max_fps)?,
+            overlay: Some(Arc::clone(&overlay)),
         });
         Ok::<_, String>((decoders, endpoint))
     };
@@ -219,6 +246,8 @@ async fn launch(
     let lifetime_path = directory.path().join("lifetime");
     let lifetime_listener = UnixListener::bind(&lifetime_path).map_err(error)?;
     let private_control = directory.path().join("video");
+    let controls = UnixListener::bind(&private_control).map_err(error)?;
+    let forwarded_control = directory.path().join("remote-video");
     let control_alias = local_control
         .map(|path| {
             if !path.is_absolute() {
@@ -240,6 +269,7 @@ async fn launch(
         "--ssh-wayland-worker".into(),
         name.as_ref().into(),
         remote_gpu,
+        max_fps.map_or_else(OsString::new, |fps| fps.to_string().into()),
     ]
     .into_iter()
     .chain(console.then(|| "--console-ready".into()))
@@ -284,7 +314,7 @@ async fn launch(
         .arg("-R")
         .arg(format!("{remote_lifetime}:{}", lifetime_path.display()))
         .arg("-L")
-        .arg(format!("{}:{remote_control}", private_control.display()))
+        .arg(format!("{}:{remote_control}", forwarded_control.display()))
         .arg("--")
         .arg(destination)
         .arg(remote)
@@ -328,11 +358,13 @@ async fn launch(
         }
         wait_for_lifetime_close(stream).await
     };
-    tokio::pin!(lifetime);
+    let overlay_run = overlay.run(&overlay_display);
+    tokio::pin!(lifetime, overlay_run);
     let mut lifetime_open = true;
     loop {
         tokio::select! {
             status = ssh.wait() => return status_message(status.map_err(error)?),
+            () = &mut overlay_run => unreachable!("overlay watch closes only on shutdown"),
             result = &mut lifetime, if lifetime_open => {
                 result?;
                 lifetime_open = false;
@@ -340,6 +372,16 @@ async fn launch(
             accepted = local.accept() => {
                 let (stream, _) = accepted.map_err(error)?;
                 connections.start(stream, display.clone(), Arc::clone(&endpoint))?;
+            }
+            accepted = controls.accept() => {
+                let (stream, _) = accepted.map_err(error)?;
+                let overlay = Arc::clone(&overlay);
+                let target = forwarded_control.clone();
+                tokio::spawn(async move {
+                    if let Err(err) = configure_local(stream, &target, &overlay).await {
+                        eprintln!("SSH Wayland local video control: {err}");
+                    }
+                });
             }
         }
     }
@@ -365,30 +407,30 @@ pub(crate) async fn worker(mut args: impl Iterator<Item = OsString>) -> Result<(
         args.next()
             .ok_or("missing SSH Wayland render node argument")?,
     )?;
+    let max_fps = string(args.next().ok_or("missing SSH Wayland max FPS argument")?)?;
+    let max_fps = if max_fps.is_empty() {
+        None
+    } else {
+        Some(max_fps.parse::<NonZeroU16>().map_err(error)?)
+    };
     let separator = args.next();
     let report_ready = separator.as_deref() == Some(std::ffi::OsStr::new("--console-ready"));
     let separator = if report_ready { args.next() } else { separator };
     if separator.as_deref() != Some(std::ffi::OsStr::new("--")) {
         return Err("missing SSH Wayland command separator".into());
     }
-    let video = default_video()?;
+    let video = default_video(max_fps)?;
     let settings = video.read().map_err(error)?.clone();
-    let gpu = tokio::task::spawn_blocking(move || {
-        ssh_video::bridge_gpu(
-            &gpu,
-            &settings.request,
-            settings.rate_control,
-            settings.preserve_alpha,
-        )
-    })
-    .await
-    .map_err(error)??;
+    let gpu = tokio::task::spawn_blocking(move || ssh_video::bridge_gpu(&gpu, &settings))
+        .await
+        .map_err(error)??;
     let endpoint = Arc::new(Endpoint {
         end: End::Application,
         promote_shm: false,
         warmup: ssh_video::ConverterWarmup::start(&gpu),
         gpu: Some(gpu.clone()),
         video: Arc::clone(&video),
+        overlay: None,
     });
     let directory = tempfile::Builder::new()
         .prefix("wmc-app-")
@@ -470,7 +512,7 @@ pub(crate) async fn worker(mut args: impl Iterator<Item = OsString>) -> Result<(
                 let config = Arc::clone(&video);
                 let gpu = gpu.clone();
                 tokio::spawn(async move {
-                    if let Err(err) = accept_config(stream, config, gpu).await {
+                    if let Err(err) = accept_config(stream, config, gpu, max_fps).await {
                         eprintln!("SSH Wayland video control: {err}");
                     }
                 });
@@ -607,11 +649,17 @@ impl Drop for SocketPath {
     }
 }
 
-fn default_video() -> Result<Arc<RwLock<VideoSettings>>, String> {
-    Ok(Arc::new(RwLock::new(parse_config(serde_json::json!({}))?)))
+fn default_video(max_fps: Option<NonZeroU16>) -> Result<Arc<RwLock<VideoSettings>>, String> {
+    Ok(Arc::new(RwLock::new(parse_config(
+        serde_json::json!({}),
+        max_fps,
+    )?)))
 }
 
-fn parse_config(mut value: serde_json::Value) -> Result<VideoSettings, String> {
+fn parse_config(
+    mut value: serde_json::Value,
+    default_max_fps: Option<NonZeroU16>,
+) -> Result<VideoSettings, String> {
     let fields = value
         .as_object_mut()
         .ok_or("SSH Wayland video options must be an object")?;
@@ -629,6 +677,12 @@ fn parse_config(mut value: serde_json::Value) -> Result<VideoSettings, String> {
         .transpose()
         .map_err(error)?
         .unwrap_or_default();
+    let max_fps = fields
+        .remove("maxFps")
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(|_| "maxFps requires an integer between 1 and 65535 or null")?
+        .unwrap_or(default_max_fps);
     let preserve_alpha = match fields.get("background") {
         None => true,
         Some(background) if background == "transparent" => {
@@ -643,6 +697,7 @@ fn parse_config(mut value: serde_json::Value) -> Result<VideoSettings, String> {
         source_color,
         preserve_alpha,
         rate_control,
+        max_fps,
     })
 }
 
@@ -650,23 +705,12 @@ async fn accept_config(
     mut stream: UnixStream,
     video: Arc<RwLock<VideoSettings>>,
     gpu: String,
+    default_max_fps: Option<NonZeroU16>,
 ) -> Result<(), String> {
-    let mut line = Vec::new();
-    BufReader::new((&mut stream).take(MAX_CONFIG_LINE))
-        .read_until(b'\n', &mut line)
-        .await
-        .map_err(error)?;
+    let value = read_config(&mut stream).await;
     let result = tokio::task::spawn_blocking(move || {
-        if line.last() != Some(&b'\n') {
-            return Err("incomplete SSH Wayland configuration".to_owned());
-        }
-        let config = parse_config(serde_json::from_slice(&line).map_err(error)?)?;
-        let mut selected = ssh_video::bridge_config(
-            &config.request,
-            &gpu,
-            config.rate_control,
-            config.preserve_alpha,
-        )?;
+        let config = parse_config(value?, default_max_fps)?;
+        let mut selected = ssh_video::bridge_config(&config, &gpu)?;
         selected["background"] = if config.preserve_alpha {
             "transparent".into()
         } else {
@@ -677,6 +721,54 @@ async fn accept_config(
     })
     .await
     .map_err(error)?;
+    reply_config(&mut stream, result).await
+}
+
+async fn configure_local(
+    mut stream: UnixStream,
+    target: &Path,
+    overlay: &Overlay,
+) -> Result<(), String> {
+    let result = async {
+        let mut value = read_config(&mut stream).await?;
+        let fields = value
+            .as_object_mut()
+            .ok_or("SSH Wayland video options must be an object")?;
+        let debug = fields
+            .remove("debugOverlay")
+            .map(|value| value.as_bool().ok_or("debugOverlay requires a boolean"))
+            .transpose()?;
+        let mut response = if debug.is_some() && fields.is_empty() {
+            serde_json::json!({"ok": true})
+        } else {
+            configure_at(target, value).await?
+        };
+        if let Some(enabled) = debug {
+            overlay.set_enabled(enabled);
+        }
+        response["debugOverlay"] = overlay.enabled().into();
+        Ok(response)
+    }
+    .await;
+    reply_config(&mut stream, result).await
+}
+
+async fn read_config(stream: &mut UnixStream) -> Result<serde_json::Value, String> {
+    let mut line = Vec::new();
+    BufReader::new(stream.take(MAX_CONFIG_LINE))
+        .read_until(b'\n', &mut line)
+        .await
+        .map_err(error)?;
+    if line.last() != Some(&b'\n') {
+        return Err("incomplete SSH Wayland configuration".into());
+    }
+    serde_json::from_slice(&line).map_err(error)
+}
+
+async fn reply_config(
+    stream: &mut UnixStream,
+    result: Result<serde_json::Value, String>,
+) -> Result<(), String> {
     let response = match result {
         Ok(selected) => selected,
         Err(error) => serde_json::json!({"error": error}),

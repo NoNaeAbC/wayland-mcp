@@ -607,6 +607,10 @@ impl WaylandGuiBackend {
             .map(|transport| transport.launch_environment())
     }
 
+    pub(crate) async fn compositor_path(&self) -> Result<PathBuf, String> {
+        backend_socket_path(&self.state.inner.lock().await.config)
+    }
+
     pub(crate) fn has_proxy_transport(&self) -> bool {
         self.current_transport().is_some()
     }
@@ -6843,11 +6847,7 @@ impl WaylandFrameTracker {
             .get(&parent_xdg)
             .ok_or("unknown popup parent")?;
         let window = self.ensure_window_for_surface(parent);
-        if let Some(old) = self.surface_to_window.insert(surface, window.clone())
-            && old != window
-        {
-            self.windows.remove(&old);
-        }
+        self.move_surface_tree_to_window(surface, &window);
         self.popup_parent.insert(surface, parent);
         self.popup_objects.insert(popup, surface);
         self.popup_order.push(surface);
@@ -6871,15 +6871,40 @@ impl WaylandFrameTracker {
         self.surface_position.entry(surface_id).or_insert((0, 0));
 
         let parent_window_id = self.ensure_window_for_surface(parent_surface_id);
-        let child_window_id = self.surface_to_window.get(&surface_id).cloned();
-        self.surface_to_window
-            .insert(surface_id, parent_window_id.clone());
-        if let Some(child_window_id) = child_window_id
-            && child_window_id != parent_window_id
-        {
-            self.windows.remove(&child_window_id);
-        }
+        self.move_surface_tree_to_window(surface_id, &parent_window_id);
         self.sync_window_from_surface(surface_id);
+    }
+
+    fn move_surface_tree_to_window(&mut self, surface_id: u32, window_id: &str) {
+        let mut pending = vec![surface_id];
+        let mut visited = HashSet::new();
+        while let Some(surface) = pending.pop() {
+            if !visited.insert(surface) {
+                continue;
+            }
+            if let Some(previous) = self.surface_to_window.insert(surface, window_id.to_owned())
+                && previous != window_id
+                && self
+                    .windows
+                    .get(&previous)
+                    .is_some_and(|window| window.input_surface_id == surface)
+            {
+                self.windows.remove(&previous);
+            }
+            pending.extend(
+                self.stacking
+                    .get(&surface)
+                    .into_iter()
+                    .flatten()
+                    .copied()
+                    .filter(|child| self.surface_parent.get(child) == Some(&surface)),
+            );
+            pending.extend(
+                self.popup_parent
+                    .iter()
+                    .filter_map(|(&child, &parent)| (parent == surface).then_some(child)),
+            );
+        }
     }
 
     fn note_subsurface_destroyed(&mut self, subsurface_id: u32) {
@@ -7154,8 +7179,10 @@ impl WaylandFrameTracker {
     }
 
     fn ensure_window_for_surface(&mut self, surface_id: u32) -> String {
-        if let Some(window_id) = self.surface_to_window.get(&surface_id).cloned() {
-            return window_id;
+        if let Some(window_id) = self.surface_to_window.get(&surface_id)
+            && self.windows.contains_key(window_id)
+        {
+            return window_id.clone();
         }
         self.next_window_id = self.next_window_id.saturating_add(1);
         let window_id = format!("{}-window-{}", self.window_id_prefix, self.next_window_id);

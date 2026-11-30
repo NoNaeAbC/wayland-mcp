@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::ffi::{CStr, CString, c_char, c_void};
+use std::num::NonZeroU16;
 use std::os::fd::{AsRawFd, BorrowedFd};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::Instant;
@@ -12,7 +13,7 @@ use crate::gui_color::{ColorDescription, GpuColorProfile};
 
 pub(crate) const MIME: &str = "application/vnd.wayland-mcp.hevc";
 pub(crate) const MAX_ACCESS_UNIT: usize = 16 * 1024 * 1024;
-const MAX_PIXELS: u64 = 8_388_608;
+pub(crate) const MAX_CODED_PIXELS: u64 = 8_912_896;
 const MAX_TONE_POINTS: usize = 16;
 pub(crate) const SSH_DECODERS_ENV: &str = "WAYLAND_MCP_SSH_DECODERS_V1";
 pub(crate) type CodecDevices = BTreeMap<String, u32>;
@@ -50,7 +51,7 @@ pub(crate) fn is_ssh_worker() -> bool {
     SSH_DECODERS.get().is_some()
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct FrameRequest {
     pub window_id: String,
@@ -111,7 +112,7 @@ pub(crate) enum ToneMap {
     Auto,
 }
 
-#[derive(Clone, Copy, Default, Deserialize, Serialize)]
+#[derive(Clone, Copy, Default, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum Background {
     #[default]
@@ -141,7 +142,14 @@ pub(crate) struct VideoSelection {
     capture_gpu: Option<String>,
     encode_gpu: String,
     decode_gpu: String,
-    predictive: bool,
+    plan: EncodePlan,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum EncodePlan {
+    Independent,
+    PredictiveVaapi,
+    PredictiveVulkan,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -155,8 +163,8 @@ struct VideoFormat {
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct BridgeFrame {
-    depth: u32,
-    chroma: u32,
+    pub depth: u32,
+    pub chroma: u32,
     screen_content: bool,
     decode_gpu: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -165,6 +173,17 @@ pub(crate) struct BridgeFrame {
     alpha_prediction: Option<FramePrediction>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     reuse_alpha: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encoding: Option<BridgeEncoding>,
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+pub(crate) struct BridgeEncoding {
+    pub nominal_fps: u32,
+    pub max_fps: Option<NonZeroU16>,
+    pub target_bitrate: u32,
+    pub quality: u32,
+    pub link_adaptive: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -193,9 +212,11 @@ impl BridgePicture {
 const WITH_ALPHA: u32 = 2;
 const ALPHA_PICTURE: u32 = 4;
 const PREDICTIVE_PLAN: u32 = 64;
+const VULKAN_STREAM_PLAN: u32 = 128;
 const INDEPENDENT: u32 = u32::MAX;
 const GROUP_LENGTH: u32 = 240;
 const VA_DECODERS_SHIFT: u32 = 16;
+const VBR_RATE_MODE: u32 = 1;
 
 pub(crate) fn has_alpha(format: u32) -> bool {
     // DRM_FORMAT_ARGB8888, ABGR8888, ARGB2101010, ABGR2101010, ABGR16161616F
@@ -227,6 +248,7 @@ pub(crate) enum BridgePixels<'a> {
 struct NativeEncodeTarget {
     device: *const c_char,
     stream: *mut c_void,
+    producer_modifier: u64,
     with_alpha: bool,
     compare_alpha: bool,
 }
@@ -366,6 +388,15 @@ pub(crate) enum StreamRateControl {
     },
 }
 
+#[derive(Clone, PartialEq)]
+pub(crate) struct VideoSettings {
+    pub request: FrameRequest,
+    pub source_color: Option<ColorDescription>,
+    pub preserve_alpha: bool,
+    pub rate_control: StreamRateControl,
+    pub max_fps: Option<NonZeroU16>,
+}
+
 #[derive(Clone, Copy, Eq, PartialEq)]
 #[repr(C)]
 struct EncodeRate {
@@ -381,9 +412,20 @@ impl StreamRateControl {
         self,
         (width, height): (u32, u32),
         alpha: bool,
+        max_fps: Option<NonZeroU16>,
         mut choose: impl FnMut(&EncodeRate) -> Result<T, String>,
     ) -> Result<(T, EncodeRate, Self), String> {
-        let mut attempt = |mode: Self| {
+        let mut attempt = |mut mode: Self| {
+            if let Self::Vbr { frame_rate, .. } | Self::ConstantQuality { frame_rate, .. } =
+                &mut mode
+            {
+                if !(1..=u32::from(u16::MAX)).contains(frame_rate) {
+                    return Err("invalid H.265 frameRate".into());
+                }
+                if let Some(max_fps) = max_fps {
+                    *frame_rate = (*frame_rate).min(u32::from(max_fps.get()));
+                }
+            }
             let rate = mode.resolve(width, height, alpha)?;
             Ok((choose(&rate)?, rate, mode))
         };
@@ -434,7 +476,7 @@ impl StreamRateControl {
                     return Err("invalid VBR target bitrate in bits per second".into());
                 }
                 EncodeRate {
-                    mode: 1,
+                    mode: VBR_RATE_MODE,
                     frame_rate,
                     target_bitrate,
                     quality: 0,
@@ -457,9 +499,6 @@ impl StreamRateControl {
                 }
             }
         };
-        if !(1..=u32::from(u16::MAX)).contains(&rate.frame_rate) {
-            return Err("invalid H.265 frameRate".into());
-        }
         Ok(rate)
     }
 }
@@ -595,7 +634,7 @@ fn options_for_extent(
     }
     let coded_width = width.max(160).next_multiple_of(64);
     let coded_height = height.max(128).next_multiple_of(64);
-    if u64::from(coded_width) * u64::from(coded_height) > MAX_PIXELS {
+    if u64::from(coded_width) * u64::from(coded_height) > MAX_CODED_PIXELS {
         return Err("coded video extent exceeds the frame pixel limit".into());
     }
     Ok(VideoOptions {
@@ -709,6 +748,7 @@ unsafe extern "C" {
         formats: *const VideoFormat,
         count: u32,
         rate_mode: u32,
+        allow_vulkan: bool,
     ) -> u32;
     fn ssh_video_decode_formats(
         device: *const c_char,
@@ -939,22 +979,24 @@ pub(crate) fn local_decoders() -> &'static CodecDevices {
     })
 }
 
-fn local_encoders(rate: Option<&EncodeRate>) -> &'static CodecDevices {
+fn local_encoders(rate: Option<&EncodeRate>, allow_vulkan: bool) -> &'static CodecDevices {
     static DEVICES: [OnceLock<CodecDevices>; 3] = [const { OnceLock::new() }; 3];
+    static VBR_WITH_VULKAN: OnceLock<CodecDevices> = OnceLock::new();
     let mode = rate.map_or(0, |rate| rate.mode);
-    DEVICES[mode as usize].get_or_init(|| {
+    let cache = if allow_vulkan && mode == VBR_RATE_MODE {
+        &VBR_WITH_VULKAN
+    } else {
+        &DEVICES[mode as usize]
+    };
+    cache.get_or_init(|| {
         probe_devices(|node, formats, count| unsafe {
-            ssh_video_encode_formats(node, formats, count, mode)
+            ssh_video_encode_formats(node, formats, count, mode, allow_vulkan)
         })
     })
 }
 
-pub(crate) fn bridge_config(
-    request: &FrameRequest,
-    default_gpu: &str,
-    rate_control: StreamRateControl,
-    preserve_alpha: bool,
-) -> Result<Value, String> {
+pub(crate) fn bridge_config(settings: &VideoSettings, default_gpu: &str) -> Result<Value, String> {
+    let request = &settings.request;
     request.validate()?;
     let capture = request.capture_gpu.as_deref().unwrap_or(default_gpu);
     render_affinity(capture)?;
@@ -962,16 +1004,12 @@ pub(crate) fn bridge_config(
         SSH_DECODERS
             .get()
             .ok_or("SSH Wayland decode capabilities are missing")?,
-        preserve_alpha,
+        settings.preserve_alpha,
     );
-    let (selection, effective_rate) = bridge_profile(
-        request,
-        capture,
-        rate_control,
-        preserve_alpha,
-        &decoders,
-        |rate| local_encoders(Some(rate)),
-    )?;
+    let (selection, effective_rate) =
+        bridge_profile(settings, capture, &decoders, |rate, allow_vulkan| {
+            local_encoders(Some(rate), allow_vulkan)
+        })?;
     Ok(json!({
         "ok": true,
         "captureGpu": capture,
@@ -981,36 +1019,37 @@ pub(crate) fn bridge_config(
         "bitDepth": selection.format.depth,
         "screenContent": selection.format.scc(),
         "rateControl": effective_rate,
+        "maxFps": settings.max_fps,
     }))
 }
 
 fn bridge_profile<'a>(
-    request: &FrameRequest,
+    settings: &VideoSettings,
     capture: &str,
-    rate_control: StreamRateControl,
-    preserve_alpha: bool,
     decoders: &CodecDevices,
-    encoders: impl Fn(&EncodeRate) -> &'a CodecDevices,
+    encoders: impl Fn(&EncodeRate, bool) -> &'a CodecDevices,
 ) -> Result<(VideoSelection, StreamRateControl), String> {
-    let (selection, _, effective_rate) = rate_control.select((64, 64), false, |rate| {
+    let rate_control = settings.rate_control;
+    let max_fps = settings.max_fps;
+    let (selection, _, effective_rate) = rate_control.select((64, 64), false, max_fps, |rate| {
         select_on_devices(
-            request,
+            &settings.request,
             Some(capture.to_owned()),
-            encoders(rate),
+            encoders(rate, true),
             decoders,
             false,
             &STREAM_FORMATS,
             |node, _, _| {
-                if preserve_alpha {
-                    rate_control.select((64, 64), true, |rate| {
-                        encoders(rate)
+                if settings.preserve_alpha {
+                    rate_control.select((64, 64), true, max_fps, |rate| {
+                        encoders(rate, false)
                             .get(node)
                             .filter(|mask| MAIN.supported_by(**mask))
                             .map(|_| ())
                             .ok_or_else(|| format!("no 8-bit 4:2:0 H.265 alpha encoder on {node}"))
                     })?;
                 }
-                Ok(false)
+                Ok(EncodePlan::Independent)
             },
         )
     })?;
@@ -1038,18 +1077,13 @@ fn choose_bridge_gpu<'a>(
     }
 }
 
-pub(crate) fn bridge_gpu(
-    requested: &str,
-    request: &FrameRequest,
-    rate_control: StreamRateControl,
-    preserve_alpha: bool,
-) -> Result<String, String> {
-    request.validate()?;
+pub(crate) fn bridge_gpu(requested: &str, settings: &VideoSettings) -> Result<String, String> {
+    settings.request.validate()?;
     let decoders = va_decoders(
         SSH_DECODERS
             .get()
             .ok_or("SSH Wayland decode capabilities are missing")?,
-        preserve_alpha,
+        settings.preserve_alpha,
     );
     if decoders.is_empty() {
         return Err(
@@ -1058,14 +1092,9 @@ pub(crate) fn bridge_gpu(
     }
     let check = |node: &str| {
         render_affinity(node)?;
-        bridge_profile(
-            request,
-            node,
-            rate_control,
-            preserve_alpha,
-            &decoders,
-            |rate| local_encoders(Some(rate)),
-        )?;
+        bridge_profile(settings, node, &decoders, |rate, allow_vulkan| {
+            local_encoders(Some(rate), allow_vulkan)
+        })?;
         if capture_modifiers(node, u32::from_le_bytes(*b"XR24")).is_empty()
             && capture_modifiers(node, u32::from_le_bytes(*b"XB24")).is_empty()
         {
@@ -1168,7 +1197,7 @@ pub(crate) fn prepare_snapshot_video(
                 (false, false),
                 None,
                 &stream,
-                None,
+                (None, false),
             )?;
             let options = request.options(
                 width,
@@ -1234,6 +1263,7 @@ pub(crate) unsafe fn convert_video_snapshot(
     let target = NativeEncodeTarget {
         device: encoder.as_ptr(),
         stream: stream.as_ptr(),
+        producer_modifier: 0,
         with_alpha: false,
         compare_alpha: false,
     };
@@ -1308,7 +1338,7 @@ fn select_video(
     (alpha, with_alpha): (bool, bool),
     rate: Option<&EncodeRate>,
     stream: &NativeStream,
-    source_depth: Option<u32>,
+    (source_depth, allow_vulkan): (Option<u32>, bool),
 ) -> Result<VideoSelection, String> {
     let (decoders, same_host) = match SSH_DECODERS.get() {
         Some(decoders) => (decoders, false),
@@ -1320,7 +1350,7 @@ fn select_video(
         (true, Some(8)) => &STREAM_FORMATS_8,
         _ => &STREAM_FORMATS,
     };
-    let encoders = local_encoders(rate);
+    let encoders = local_encoders(rate, allow_vulkan);
     let choose = |predictive| {
         select_on_devices(
             request,
@@ -1343,6 +1373,9 @@ fn select_video(
                 }
                 if predictive {
                     options.mode |= PREDICTIVE_PLAN;
+                    if allow_vulkan {
+                        options.mode |= VULKAN_STREAM_PLAN;
+                    }
                 }
                 let device = CString::new(node).map_err(|error| error.to_string())?;
                 let mut error = [0; 512];
@@ -1365,7 +1398,13 @@ fn select_video(
                         native_error(&error)
                     ));
                 }
-                Ok(predictive)
+                Ok(if status == 1 {
+                    EncodePlan::PredictiveVulkan
+                } else if predictive {
+                    EncodePlan::PredictiveVaapi
+                } else {
+                    EncodePlan::Independent
+                })
             },
         )
     };
@@ -1384,7 +1423,7 @@ fn select_on_devices(
     decoders: &CodecDevices,
     same_host: bool,
     automatic: &[VideoFormat],
-    mut prepare: impl FnMut(&str, &str, VideoFormat) -> Result<bool, String>,
+    mut prepare: impl FnMut(&str, &str, VideoFormat) -> Result<EncodePlan, String>,
 ) -> Result<VideoSelection, String> {
     let requested = request.requested_format();
     let same_sampling = requested
@@ -1426,8 +1465,8 @@ fn select_on_devices(
             ) else {
                 continue;
             };
-            let predictive = match prepare(encode_gpu, decode_gpu, format) {
-                Ok(predictive) => predictive,
+            let plan = match prepare(encode_gpu, decode_gpu, format) {
+                Ok(plan) => plan,
                 Err(error) => {
                     prepare_error = Some(format!("prepare H.265 encode on {encode_gpu}: {error}"));
                     continue;
@@ -1438,7 +1477,7 @@ fn select_on_devices(
                 encode_gpu: encode_gpu.to_owned(),
                 decode_gpu: decode_gpu.to_owned(),
                 capture_gpu,
-                predictive,
+                plan,
             });
         }
     }
@@ -1696,6 +1735,7 @@ struct EncodeReference {
     decode_gpu: String,
     format: VideoFormat,
     rate: EncodeRate,
+    plan: EncodePlan,
     prediction: FramePrediction,
 }
 
@@ -1706,7 +1746,7 @@ impl PredictionEncoder {
         selection: &VideoSelection,
         rate: EncodeRate,
     ) -> Result<Option<FramePrediction>, String> {
-        if !selection.predictive {
+        if selection.plan == EncodePlan::Independent {
             self.reference = None;
             return Ok(None);
         }
@@ -1716,6 +1756,7 @@ impl PredictionEncoder {
             && reference.decode_gpu == selection.decode_gpu
             && reference.format == selection.format
             && reference.rate == rate
+            && reference.plan == selection.plan
             && reference.prediction.poc + 1 < GROUP_LENGTH
         {
             reference.prediction.poc += 1;
@@ -1735,6 +1776,7 @@ impl PredictionEncoder {
             decode_gpu: selection.decode_gpu.clone(),
             format: selection.format,
             rate,
+            plan: selection.plan,
             prediction,
         });
         Ok(Some(prediction))
@@ -1751,19 +1793,20 @@ struct PreparedBridgeFrame {
 
 fn prepare_bridge_frame(
     request: &FrameRequest,
+    settings: &VideoSettings,
     capture_gpu: &str,
     source: &BridgeSource<'_>,
-    preserve_alpha: bool,
-    rate_control: StreamRateControl,
     encoder: &mut BridgeEncoder,
 ) -> Result<PreparedBridgeFrame, String> {
+    let rate_control = settings.rate_control;
+    let max_fps = settings.max_fps;
     let (width, height) = source.extent;
     let source_depth = match source.format.to_le_bytes()[2] {
         b'3' | b'4' => 10,
         _ => 8,
     };
-    let with_alpha = preserve_alpha && has_alpha(source.format);
-    let (selection, rate, _) = rate_control.select(source.extent, false, |rate| {
+    let with_alpha = settings.preserve_alpha && has_alpha(source.format);
+    let (selection, rate, _) = rate_control.select(source.extent, false, max_fps, |rate| {
         select_video(
             request,
             capture_gpu,
@@ -1771,7 +1814,10 @@ fn prepare_bridge_frame(
             (false, with_alpha),
             Some(rate),
             &encoder.stream,
-            Some(source_depth),
+            (
+                Some(source_depth),
+                matches!(source.pixels, BridgePixels::Dmabuf(_)) && !with_alpha,
+            ),
         )
     })?;
     let mut options = request.options(
@@ -1790,7 +1836,7 @@ fn prepare_bridge_frame(
         alpha_request.screen_content = Some(false);
         alpha_request.decode_gpu = Some(selection.decode_gpu.clone());
         alpha_request.encode_gpu = Some(selection.encode_gpu.clone());
-        let (selection, rate, _) = rate_control.select(source.extent, true, |rate| {
+        let (selection, rate, _) = rate_control.select(source.extent, true, max_fps, |rate| {
             select_video(
                 &alpha_request,
                 capture_gpu,
@@ -1798,7 +1844,7 @@ fn prepare_bridge_frame(
                 (true, false),
                 Some(rate),
                 &encoder.stream,
-                Some(8),
+                (Some(8), false),
             )
         })?;
         Some(AlphaSettings {
@@ -1810,22 +1856,25 @@ fn prepare_bridge_frame(
         None
     };
     let shm;
-    let (input, plane) = match source.pixels {
+    let (input, plane, producer_modifier) = match source.pixels {
         BridgePixels::Shm { fd, stride, offset } => {
             shm = NativeShm {
                 fd: fd.as_raw_fd(),
                 stride,
                 offset,
             };
-            (std::ptr::from_ref(&shm), std::ptr::null())
+            (std::ptr::from_ref(&shm), std::ptr::null(), 0)
         }
-        BridgePixels::Dmabuf(plane) => (std::ptr::null(), std::ptr::from_ref(plane)),
+        BridgePixels::Dmabuf(plane) => {
+            (std::ptr::null(), std::ptr::from_ref(plane), plane.modifier)
+        }
     };
     let encode_device =
         CString::new(selection.encode_gpu.as_str()).map_err(|error| error.to_string())?;
     let target = NativeEncodeTarget {
         device: encode_device.as_ptr(),
         stream: encoder.stream.as_ptr(),
+        producer_modifier,
         with_alpha,
         compare_alpha: with_alpha && alpha_config == encoder.previous_alpha,
     };
@@ -1967,14 +2016,13 @@ fn copy_dma_buf(
 }
 
 pub(crate) fn encode_bridge(
-    request: &FrameRequest,
+    settings: &VideoSettings,
     capture_gpu: &str,
     source: BridgeSource<'_>,
-    preserve_alpha: bool,
-    rate_control: StreamRateControl,
     encoder: &mut BridgeEncoder,
     release_source: impl FnOnce() -> Result<(), String>,
 ) -> Result<BridgePicture, String> {
+    let request = &settings.request;
     let (width, height) = source.extent;
     let prepare_start = timing_start();
     let producer = source.producer_gpu.unwrap_or(capture_gpu);
@@ -1993,8 +2041,8 @@ pub(crate) fn encode_bridge(
                 && route.extent == source.extent
                 && route.requested_format == requested_format
                 && route.requested_decoder == request.decode_gpu
-                && route.rate == rate_control
-                && route.preserve_alpha == preserve_alpha
+                && route.rate == settings.rate_control
+                && route.preserve_alpha == settings.preserve_alpha
         })
         .map(|route| route.encoder.clone());
     let candidates = encoder_nodes(
@@ -2005,14 +2053,7 @@ pub(crate) fn encode_bridge(
     let mut attempted = request.clone();
     for node in candidates {
         attempted.encode_gpu = Some(node.to_owned());
-        match prepare_bridge_frame(
-            &attempted,
-            producer,
-            &source,
-            preserve_alpha,
-            rate_control,
-            encoder,
-        ) {
+        match prepare_bridge_frame(&attempted, settings, producer, &source, encoder) {
             Ok(prepared) => {
                 result = Ok(prepared);
                 break;
@@ -2044,8 +2085,8 @@ pub(crate) fn encode_bridge(
             extent: source.extent,
             requested_format,
             requested_decoder: request.decode_gpu.clone(),
-            rate: rate_control,
-            preserve_alpha,
+            rate: settings.rate_control,
+            preserve_alpha: settings.preserve_alpha,
         });
     }
     release_source()?;
@@ -2106,6 +2147,14 @@ pub(crate) fn encode_bridge(
             prediction,
             alpha_prediction,
             reuse_alpha,
+            encoding: Some(BridgeEncoding {
+                nominal_fps: rate.frame_rate,
+                max_fps: settings.max_fps,
+                target_bitrate: rate.target_bitrate,
+                quality: rate.quality,
+                link_adaptive: rate.mode == 1
+                    && matches!(settings.rate_control, StreamRateControl::TransportVbr(_)),
+            }),
         },
         color,
         alpha,
@@ -2379,7 +2428,7 @@ mod tests {
     #[test]
     fn streaming_rate_resolves_nominal_cadence_and_quality() {
         let (_, preferred, _) = StreamRateControl::default()
-            .select((1280, 720), false, |_| Ok(()))
+            .select((1280, 720), false, None, |_| Ok(()))
             .unwrap();
         assert_eq!(
             (preferred.mode, preferred.frame_rate, preferred.quality),
@@ -2388,7 +2437,7 @@ mod tests {
 
         let mut tried = Vec::new();
         let (_, fallback, _) = StreamRateControl::default()
-            .select((1280, 720), false, |rate| {
+            .select((1280, 720), false, None, |rate| {
                 tried.push(rate.mode);
                 if rate.mode == 2 {
                     return Err("constant quality unavailable".into());
@@ -2402,22 +2451,56 @@ mod tests {
             (1, 120, 27_648_000)
         );
         let transport = StreamRateControl::TransportVbr(8_000_000);
-        let (_, color, _) = transport.select((1280, 720), false, |_| Ok(())).unwrap();
+        let (_, color, _) = transport
+            .select((1280, 720), false, None, |_| Ok(()))
+            .unwrap();
         assert_eq!(
             (color.mode, color.frame_rate, color.target_bitrate),
             (1, 60, 8_000_000)
         );
-        let (_, mask, _) = transport.select((1280, 720), true, |_| Ok(())).unwrap();
+        let (_, mask, _) = transport
+            .select((1280, 720), true, None, |_| Ok(()))
+            .unwrap();
         assert_eq!((mask.mode, mask.frame_rate, mask.quality), (2, 120, 16));
         let quality: StreamRateControl = serde_json::from_value(json!({
             "mode": "constantQuality", "quality": 23, "frameRate": 60
         }))
         .unwrap();
-        let (_, quality, _) = quality.select((1280, 720), false, |_| Ok(())).unwrap();
+        let (_, quality, _) = quality
+            .select((1280, 720), false, None, |_| Ok(()))
+            .unwrap();
         assert_eq!(
             (quality.mode, quality.frame_rate, quality.quality),
             (2, 60, 23)
         );
+    }
+
+    #[test]
+    fn capped_stream_uses_the_lower_nominal_rate_for_bitrate_calculation() {
+        let cap = NonZeroU16::new(30);
+        let extent = (1280, 720);
+        let vbr = StreamRateControl::Vbr {
+            frame_rate: 120,
+            target_bitrate: None,
+        };
+        let (_, rate, mode) = vbr.select(extent, false, cap, |_| Ok(())).unwrap();
+        assert_eq!(rate.frame_rate, 30);
+        assert_eq!(rate.target_bitrate, 6_912_000);
+        assert!(matches!(
+            mode,
+            StreamRateControl::Vbr {
+                frame_rate: 30,
+                target_bitrate: None
+            }
+        ));
+
+        let auto = StreamRateControl::TransportVbr(8_000_000);
+        let (_, rate, _) = auto.select(extent, false, cap, |_| Ok(())).unwrap();
+        assert_eq!((rate.frame_rate, rate.target_bitrate), (30, 8_000_000));
+        let (_, rate, _) = auto
+            .select(extent, false, NonZeroU16::new(120), |_| Ok(()))
+            .unwrap();
+        assert_eq!(rate.frame_rate, 60);
     }
 
     #[test]
@@ -2433,7 +2516,7 @@ mod tests {
                 &CodecDevices::from([(DECODE.into(), mask)]),
                 false,
                 &AUTO_FORMATS,
-                |_, _, _| Ok(false),
+                |_, _, _| Ok(EncodePlan::Independent),
             )
             .unwrap();
             assert_eq!(selection.format, expected);
@@ -2445,33 +2528,23 @@ mod tests {
 
     #[test]
     fn bridge_bootstrap_can_keep_the_graphics_device_without_an_encoder() {
-        let request: FrameRequest = serde_json::from_value(json!({"windowId": ""})).unwrap();
+        let settings = VideoSettings {
+            request: serde_json::from_value(json!({"windowId": ""})).unwrap(),
+            source_color: None,
+            preserve_alpha: true,
+            rate_control: StreamRateControl::Auto,
+            max_fps: None,
+        };
         let encoders = CodecDevices::from([(CAPTURE.into(), MAIN.bit().unwrap())]);
         let decoders = CodecDevices::from([(DECODE.into(), MAIN.bit().unwrap())]);
-        let choose = |node: &str| {
-            bridge_profile(
-                &request,
-                node,
-                StreamRateControl::Auto,
-                true,
-                &decoders,
-                |_| &encoders,
-            )
-            .map(|_| ())
-        };
+        let choose =
+            |node: &str| bridge_profile(&settings, node, &decoders, |_, _| &encoders).map(|_| ());
         assert_eq!(
             choose_bridge_gpu([ENCODE, CAPTURE], choose).unwrap(),
             ENCODE
         );
-        let (selection, _) = bridge_profile(
-            &request,
-            ENCODE,
-            StreamRateControl::Auto,
-            true,
-            &decoders,
-            |_| &encoders,
-        )
-        .unwrap();
+        let (selection, _) =
+            bridge_profile(&settings, ENCODE, &decoders, |_, _| &encoders).unwrap();
         assert_eq!(selection.capture_gpu.as_deref(), Some(ENCODE));
         assert_eq!(selection.encode_gpu, CAPTURE);
         assert_eq!(selection.decode_gpu, DECODE);
@@ -2491,7 +2564,7 @@ mod tests {
             &decoders,
             false,
             &AUTO_FORMATS,
-            |_, _, _| Ok(false),
+            |_, _, _| Ok(EncodePlan::Independent),
         )
         .unwrap();
         assert_eq!(selection.format, format);
@@ -2534,6 +2607,7 @@ mod tests {
                 prediction: Some(FramePrediction { group: 1, poc: 1 }),
                 alpha_prediction: None,
                 reuse_alpha: false,
+                encoding: None,
             },
             color: vec![0],
             alpha: Vec::new(),
@@ -2551,6 +2625,38 @@ mod tests {
             ),
             Err("missing SSH H.265 picture reference".into()),
         );
+    }
+
+    #[test]
+    fn changing_encoder_backend_starts_a_new_prediction_group() -> Result<(), String> {
+        let mut selection = VideoSelection {
+            capture_gpu: Some(CAPTURE.into()),
+            encode_gpu: ENCODE.into(),
+            decode_gpu: DECODE.into(),
+            format: MAIN,
+            plan: EncodePlan::PredictiveVulkan,
+        };
+        let extent = (1280, 720);
+        let (_, rate, _) = StreamRateControl::Vbr {
+            frame_rate: 60,
+            target_bitrate: None,
+        }
+        .select(extent, false, None, |_| Ok(()))?;
+        let mut prediction = PredictionEncoder::default();
+        assert_eq!(
+            prediction.next(extent, &selection, rate)?,
+            Some(FramePrediction { group: 1, poc: 0 })
+        );
+        assert_eq!(
+            prediction.next(extent, &selection, rate)?,
+            Some(FramePrediction { group: 1, poc: 1 })
+        );
+        selection.plan = EncodePlan::PredictiveVaapi;
+        assert_eq!(
+            prediction.next(extent, &selection, rate)?,
+            Some(FramePrediction { group: 2, poc: 0 })
+        );
+        Ok(())
     }
 
     #[test]
@@ -2604,17 +2710,23 @@ mod tests {
             (10, 444, rate),
             (10, 422, vbr),
         ] {
-            let request: FrameRequest = serde_json::from_value(json!({
-                "windowId": "", "captureGpu": node, "encodeGpu": node, "decodeGpu": node,
-                "chroma": chroma, "bitDepth": depth, "screenContent": false,
-            }))
-            .unwrap();
+            let settings = VideoSettings {
+                request: serde_json::from_value(json!({
+                    "windowId": "", "captureGpu": node, "encodeGpu": node, "decodeGpu": node,
+                    "chroma": chroma, "bitDepth": depth, "screenContent": false,
+                }))
+                .unwrap(),
+                source_color: None,
+                preserve_alpha: true,
+                rate_control: rate,
+                max_fps: None,
+            };
             let mut encoders = [BridgeEncoder::default(), BridgeEncoder::default()];
             let mut decoders = [BridgeDecoder::default(), BridgeDecoder::default()];
             for poc in 0..4 {
                 for (surface, format) in [ar24, xr24].into_iter().enumerate() {
                     let picture = encode_bridge(
-                        &request,
+                        &settings,
                         &node,
                         BridgeSource {
                             extent: (width, height),
@@ -2628,8 +2740,6 @@ mod tests {
                             color: None,
                             implicit_sync: true,
                         },
-                        true,
-                        rate,
                         &mut encoders[surface],
                         || Ok(()),
                     )
@@ -2672,11 +2782,17 @@ mod tests {
         use std::os::fd::{AsFd, FromRawFd};
 
         let node = std::env::var("WAYLAND_MCP_TEST_GPU").unwrap_or_else(|_| CAPTURE.into());
-        let request = serde_json::from_value(json!({
-            "windowId": "", "captureGpu": node, "encodeGpu": node, "decodeGpu": node,
-            "chroma": 420, "bitDepth": 8, "screenContent": false
-        }))
-        .unwrap();
+        let settings = VideoSettings {
+            request: serde_json::from_value(json!({
+                "windowId": "", "captureGpu": node, "encodeGpu": node, "decodeGpu": node,
+                "chroma": 420, "bitDepth": 8, "screenContent": false
+            }))
+            .unwrap(),
+            source_color: None,
+            preserve_alpha: false,
+            rate_control: Default::default(),
+            max_fps: None,
+        };
         let (width, height) = (193, 129);
         let stride = 4 * width;
         let fd = unsafe {
@@ -2693,7 +2809,7 @@ mod tests {
             0
         );
         let picture = encode_bridge(
-            &request,
+            &settings,
             &node,
             BridgeSource {
                 extent: (width, height),
@@ -2707,8 +2823,6 @@ mod tests {
                 color: None,
                 implicit_sync: true,
             },
-            false,
-            StreamRateControl::default(),
             &mut BridgeEncoder::default(),
             || Ok(()),
         )?;
@@ -2726,7 +2840,7 @@ mod tests {
         assert_eq!(staging.width(), 256);
         copy_dma_buf(&node, &options, &first.plane(), &staging, false)?;
         let picture = encode_bridge(
-            &request,
+            &settings,
             &node,
             BridgeSource {
                 extent: (width, height),
@@ -2736,8 +2850,6 @@ mod tests {
                 color: None,
                 implicit_sync: false,
             },
-            false,
-            StreamRateControl::default(),
             &mut BridgeEncoder::default(),
             || Ok(()),
         )?;
@@ -2787,7 +2899,7 @@ mod tests {
                 .unwrap();
         let selection = VideoSelection {
             capture_gpu: None,
-            predictive: false,
+            plan: EncodePlan::Independent,
             encode_gpu: ENCODE.into(),
             decode_gpu: DECODE.into(),
             format: MAIN,

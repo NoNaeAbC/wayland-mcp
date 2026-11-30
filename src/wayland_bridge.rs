@@ -7,8 +7,8 @@ use super::{
 };
 use crate::gui_color::{ColorDescription, SurfaceColors};
 use crate::ssh_video::{
-    self, BridgePicture, BridgePixels, BridgePlane, BridgeSource, DisplayPixels, FrameRequest,
-    NativeShm,
+    self, BridgePicture, BridgePixels, BridgePlane, BridgeSource, DisplayPixels, NativeShm,
+    VideoSettings,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
@@ -18,20 +18,25 @@ use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::os::unix::net::UnixStream;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 #[path = "wayland_bridge_display.rs"]
 mod display;
 pub(crate) use display::{DisplayBuffer, display_buffer_affinity};
 #[path = "wayland_bridge_buffers.rs"]
 mod host;
+#[path = "wayland_bridge_overlay.rs"]
+pub(crate) mod overlay;
 #[path = "wayland_bridge_presentation.rs"]
 mod presentation;
 #[path = "wayland_bridge_sync.rs"]
 mod sync;
 
 const MAX_KEYMAP: usize = 4 * 1024 * 1024;
-const MAX_FDS: usize = 28;
+// SCM_RIGHTS batches can spill across Wayland message boundaries. Apply a
+// bound to the pending stream queue rather than to one libwayland send batch.
+const MAX_PENDING_FDS: usize = 1024;
+const MAX_QUEUED_REQUESTS: usize = 256;
 const MAX_POOL: u64 = 512 * 1024 * 1024;
 const XR24: u32 = u32::from_le_bytes(*b"XR24");
 const AR24: u32 = u32::from_le_bytes(*b"AR24");
@@ -41,7 +46,7 @@ const XB30: u32 = u32::from_le_bytes(*b"XB30");
 const AB30: u32 = u32::from_le_bytes(*b"AB30");
 const TF_GAMMA22: u32 = 2;
 const TF_SRGB: u32 = 9;
-const WIRE_VERSION: &[u8; 14] = b"WMC-WAYLAND-8\0";
+const WIRE_VERSION: &[u8; 15] = b"WMC-WAYLAND-11\0";
 
 fn clock_identity() -> [u8; 44] {
     let mut identity = [0; 44];
@@ -101,33 +106,42 @@ struct TransportRate {
     limit: Option<(u32, Instant)>,
 }
 
+const TRANSPORT_WINDOW: usize = 16;
+
+fn estimate_capacity(samples: &VecDeque<PictureTransfer>) -> Option<u64> {
+    if samples.len() < TRANSPORT_WINDOW {
+        return None;
+    }
+    // Short transfers and idle-window updates give no reliable capacity data.
+    let mut slow = [0; TRANSPORT_WINDOW];
+    let mut count = 0;
+    for &PictureTransfer { bytes, nanos } in samples {
+        if bytes >= 12_000 && nanos >= 12_000_000 {
+            slow[count] = u64::from(bytes) * 8_000_000 / (nanos / 1_000);
+            count += 1;
+        }
+    }
+    if count < 6 {
+        return None;
+    }
+    let (_, median, _) = slow[..count].select_nth_unstable(count / 2);
+    Some(*median)
+}
+
+fn remember_transfer(samples: &mut VecDeque<PictureTransfer>, transfer: PictureTransfer) {
+    if samples.len() == TRANSPORT_WINDOW {
+        samples.pop_front();
+    }
+    samples.push_back(transfer);
+}
+
 impl TransportRate {
     fn received(&mut self, transfer: PictureTransfer, now: Instant) -> Option<u32> {
-        const WINDOW: usize = 16;
-        if self.samples.len() == WINDOW {
-            self.samples.pop_front();
-        }
-        self.samples.push_back(transfer);
-        if self.samples.len() < WINDOW {
-            return None;
-        }
-        // Require sustained waits for substantial pictures. A slow keyframe
-        // or an idle window with a tiny update gives no reliable capacity data.
-        let mut slow = [0; WINDOW];
-        let mut count = 0;
-        for &PictureTransfer { bytes, nanos } in &self.samples {
-            if bytes >= 12_000 && nanos >= 12_000_000 {
-                slow[count] = u64::from(bytes) * 8_000_000 / (nanos / 1_000);
-                count += 1;
-            }
-        }
-        if count < 6 {
-            return None;
-        }
-        let (_, capacity, _) = slow[..count].select_nth_unstable(count / 2);
+        remember_transfer(&mut self.samples, transfer);
+        let capacity = estimate_capacity(&self.samples)?;
         // VA-API VBR allows peaks at twice the target. Keep that peak
         // within the estimated transport capacity.
-        let limit = (*capacity / 2_000_000).clamp(2, 80) as u32 * 1_000_000;
+        let limit = (capacity / 2_000_000).clamp(2, 80) as u32 * 1_000_000;
         if self.limit.is_some_and(|(previous, changed)| {
             limit >= previous * 3 / 4 || now.duration_since(changed).as_secs() < 2
         }) {
@@ -254,20 +268,13 @@ fn write_control(mut stream: &UnixStream, words: &[u64]) -> Result<(), String> {
     stream.write_all(&packet[..16 + len]).map_err(io_error)
 }
 
-#[derive(Clone)]
-pub(crate) struct VideoSettings {
-    pub request: FrameRequest,
-    pub source_color: Option<ColorDescription>,
-    pub preserve_alpha: bool,
-    pub rate_control: ssh_video::StreamRateControl,
-}
-
 pub(crate) struct Endpoint {
     pub end: End,
     pub promote_shm: bool,
     pub warmup: Option<ssh_video::ConverterWarmup>,
     pub gpu: Option<String>,
     pub video: Arc<std::sync::RwLock<VideoSettings>>,
+    pub overlay: Option<Arc<overlay::Overlay>>,
 }
 
 pub(crate) fn relay(
@@ -277,7 +284,7 @@ pub(crate) fn relay(
 ) -> Result<(), String> {
     let mut peer = tunnel;
     peer.write_all(WIRE_VERSION).map_err(io_error)?;
-    let mut version = [0; 14];
+    let mut version = [0; WIRE_VERSION.len()];
     peer.read_exact(&mut version).map_err(io_error)?;
     if &version != WIRE_VERSION {
         return Err("incompatible SSH Wayland endpoint".into());
@@ -355,9 +362,10 @@ fn relay_wayland(
 }
 
 fn receive_native(stream: &UnixStream, queue: &mut VecDeque<OwnedFd>) -> Result<Vec<u8>, String> {
-    let WaylandWireMessage { bytes, fds } = read_wayland_wire_message_blocking(stream, MAX_FDS)?;
+    let WaylandWireMessage { bytes, fds } =
+        read_wayland_wire_message_blocking(stream, MAX_PENDING_FDS)?;
     queue.extend(fds);
-    if queue.len() > 128 {
+    if queue.len() > MAX_PENDING_FDS {
         return Err("too many pending Wayland descriptors".into());
     }
     Ok(bytes)
@@ -370,11 +378,90 @@ fn take_fds(queue: &mut VecDeque<OwnedFd>, count: usize) -> Result<Vec<OwnedFd>,
     Ok(queue.drain(..count).collect())
 }
 
+#[derive(Default)]
+struct SourceRequests {
+    queued: VecDeque<Vec<u8>>,
+    fds: VecDeque<OwnedFd>,
+}
+
+impl SourceRequests {
+    fn read(&mut self, native: &UnixStream) -> Result<Vec<u8>, String> {
+        match self.queued.pop_front() {
+            Some(bytes) => Ok(bytes),
+            None => receive_native(native, &mut self.fds),
+        }
+    }
+
+    fn superseded(
+        &mut self,
+        native: &UnixStream,
+        surface: u32,
+        latch: u32,
+    ) -> Result<bool, String> {
+        // Read one bounded batch. Its newest picture must reach the encoder
+        // even when the application continues to fill the socket.
+        if self.queued.is_empty() {
+            while self.queued.len() < MAX_QUEUED_REQUESTS
+                && self.fds.len() < MAX_PENDING_FDS / 2
+                && native_has_complete_request(native)?
+            {
+                self.queued
+                    .push_back(receive_native(native, &mut self.fds)?);
+            }
+        }
+        let mut attached = false;
+        let mut picture = false;
+        for bytes in &self.queued {
+            let header = decode_wayland_header(bytes)?;
+            if header.object_id == latch && header.opcode == 0 {
+                return Ok(false);
+            }
+            if header.object_id == surface {
+                match header.opcode {
+                    0 => return Ok(false),
+                    1 if bytes.len() == 20 => {
+                        attached = bytes[8..12] != [0; 4];
+                        if !attached || bytes[12..20] != [0; 8] {
+                            return Ok(false);
+                        }
+                    }
+                    6 if attached => {
+                        picture = true;
+                        attached = false;
+                    }
+                    _ => {}
+                }
+            }
+            if picture && header.object_id == latch && header.opcode == 6 {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn references_buffer(&self, buffer: u32) -> bool {
+        let attachment_header = (20u32 << 16 | 1).to_ne_bytes();
+        self.queued.iter().any(|bytes| {
+            bytes.len() == 20
+                && bytes[4..8] == attachment_header
+                && bytes[8..12] == buffer.to_ne_bytes()
+        })
+    }
+}
+
 fn fd_count(specs: &[super::GeneratedArgSpec]) -> usize {
     specs
         .iter()
         .filter(|arg| arg.kind == GeneratedArgKind::Fd)
         .count()
+}
+
+#[derive(Default)]
+struct SourceEncoder {
+    encoder: ssh_video::BridgeEncoder,
+    settings: Option<VideoSettings>,
+    extent: Option<(u32, u32, u32, i32, i32)>,
+    can_reuse: bool,
 }
 
 fn requests(
@@ -386,14 +473,15 @@ fn requests(
     tunnel_write: &Mutex<()>,
 ) -> Result<(), String> {
     let from_app = endpoint.end == End::Application;
-    let mut encoders = HashMap::new();
+    let mut encoders = HashMap::<u32, SourceEncoder>::new();
+    let mut last_latch = HashMap::<u32, Instant>::new();
     let mut decoders = HashMap::new();
-    let mut pending_fds = VecDeque::new();
+    let mut source = SourceRequests::default();
     loop {
         let (mut packet, transfer) = if from_app {
             (
                 Packet {
-                    bytes: receive_native(native, &mut pending_fds)?,
+                    bytes: source.read(native)?,
                     payload: Payload::None,
                 },
                 None,
@@ -412,31 +500,86 @@ fn requests(
         };
         let mut action = {
             let mut state = state.lock().map_err(io_error)?;
-            state.request(&mut packet.bytes, &mut pending_fds)?
+            state.request(&mut packet.bytes, &mut source.fds)?
         };
-        if !action.frame_ready.is_empty() {
-            let _writer = native_write.lock().map_err(io_error)?;
-            let now = (presentation::monotonic()? / 1_000_000) as u32;
-            for callback in action.frame_ready.drain(..) {
-                write_native(native, &wire(callback, 0, &[now], Vec::new()).bytes, &[])?;
-            }
-        }
+        let mut settings = if from_app && (action.frame_commit.is_some() || action.latch.is_some())
+        {
+            Some(endpoint.video.read().map_err(io_error)?.clone())
+        } else {
+            None
+        };
+        let cap = settings.as_ref().and_then(|settings| settings.max_fps);
         if let Some(surface) = action.destroy_surface {
             encoders.remove(&surface);
             decoders.remove(&surface);
+            last_latch.remove(&surface);
         }
+        let mut reused = false;
+        let mut skipped = false;
+        if let (Some(commit), Some(settings)) = (&action.commit, &mut settings) {
+            if settings.rate_control == ssh_video::StreamRateControl::Auto {
+                let mut state = state.lock().map_err(io_error)?;
+                if let Some((limit, _)) = state.rates.entry(commit.surface).or_default().limit {
+                    settings.rate_control = ssh_video::StreamRateControl::TransportVbr(limit);
+                }
+            }
+            let stream = encoders.entry(commit.surface).or_default();
+            if commit.unchanged_held_buffer
+                && stream.can_reuse
+                && stream.settings.as_ref() == Some(settings)
+            {
+                if ssh_video::timing_enabled() {
+                    eprintln!(
+                        "SSH reuse surface={} buffer={}",
+                        commit.surface, commit.attach.id
+                    );
+                }
+                action.commit = None;
+                reused = true;
+            } else if commit.sync.is_none()
+                && !commit.has_release_callback
+                && matches!(commit.attach.buffer.backing, Backing::SourceDma(_))
+                && !commit.changed_color
+                && commit.attach.x == 0
+                && commit.attach.y == 0
+                && stream.settings.as_ref() == Some(settings)
+                && stream.extent == Some(commit.attach.geometry())
+                && let Some(frame) = &action.frame_commit
+                && source.superseded(native, commit.surface, frame.latch)?
+            {
+                if ssh_video::timing_enabled() {
+                    eprintln!("SSH skipped video surface={}", commit.surface);
+                }
+                stream.can_reuse = false;
+                action.commit = None;
+                skipped = true;
+            }
+        }
+        if let Some(frame) = &mut action.frame_commit {
+            let mut guard = state.lock().map_err(io_error)?;
+            action.latch = guard.frame_latch(frame, reused || skipped);
+            guard
+                .feedback
+                .commit(frame.surface, frame.latch, skipped, action.latch.is_some());
+            frame.has_buffer &= !skipped;
+            if action.detach.is_some()
+                && let Some(stream) = encoders.get_mut(&frame.surface)
+            {
+                stream.extent = None;
+                stream.can_reuse = false;
+            }
+        }
+        let paced = action.latch.zip(cap);
+        if action.forward
+            && paced.is_none()
+            && let Some(frame) = action.frame_commit.take()
+        {
+            finish_frame_commit(native, state, native_write, frame.surface, frame.has_buffer)?;
+        }
+        let mut release_after_pacing = None;
         if let Some(commit) = action.commit {
             let surface = commit.surface;
-            if from_app {
-                // A release may cross an attach in the other direction. The
-                // request stream alone cannot identify an unchanged picture.
-                let mut settings = endpoint.video.read().map_err(io_error)?.clone();
-                if settings.rate_control == ssh_video::StreamRateControl::Auto {
-                    let mut state = state.lock().map_err(io_error)?;
-                    if let Some((limit, _)) = state.rates.entry(surface).or_default().limit {
-                        settings.rate_control = ssh_video::StreamRateControl::TransportVbr(limit);
-                    }
-                }
+            if let Some(settings) = settings {
                 let gpu = settings
                     .request
                     .capture_gpu
@@ -458,21 +601,47 @@ fn requests(
                     warmup.adopt(gpu);
                 }
                 let color = commit.color.as_ref().or(settings.source_color.as_ref());
+                let implicit_sync = commit.sync.is_none();
+                let buffer_id = commit.attach.id;
+                let retain_implicit =
+                    implicit_sync && matches!(commit.attach.buffer.backing, Backing::SourceDma(_));
+                let mut release_source = (!retain_implicit).then_some(move || match commit.sync {
+                    Some(sync) => sync.release(),
+                    None => {
+                        let _writer = native_write.lock().map_err(io_error)?;
+                        write_native(native, &wire(buffer_id, 0, &[], Vec::new()).bytes, &[])
+                    }
+                });
+                let stream = encoders.entry(surface).or_default();
+                let extent = commit.attach.geometry();
                 packet.payload = commit.attach.buffer.encode(
                     &settings,
                     gpu,
                     color,
-                    commit.sync,
-                    encoders.entry(surface).or_default(),
+                    implicit_sync,
+                    &mut stream.encoder,
                     || {
-                        let _writer = native_write.lock().map_err(io_error)?;
-                        write_native(
-                            native,
-                            &wire(commit.attach.id, 0, &[], Vec::new()).bytes,
-                            &[],
-                        )
+                        if paced.is_none()
+                            && let Some(release) = release_source.take()
+                        {
+                            release()
+                        } else {
+                            Ok(())
+                        }
                     },
                 )?;
+                Packet {
+                    bytes: wire(
+                        surface,
+                        1,
+                        &[buffer_id, commit.attach.x as u32, commit.attach.y as u32],
+                        Vec::new(),
+                    )
+                    .bytes,
+                    payload: Payload::None,
+                }
+                .write(tunnel)?;
+                release_after_pacing = release_source;
                 if commit.changed_color && std::env::var_os("WAYLAND_MCP_TRACE").is_some() {
                     let tone_map = settings.request.effective_tone_map(
                         commit.attach.buffer.format,
@@ -487,6 +656,9 @@ fn requests(
                         ),
                     );
                 }
+                stream.settings = Some(settings);
+                stream.extent = Some(extent);
+                stream.can_reuse = !commit.has_release_callback;
             } else {
                 let Payload::Picture(picture) =
                     std::mem::replace(&mut packet.payload, Payload::None)
@@ -520,6 +692,14 @@ fn requests(
                     decoders.entry(surface).or_default(),
                     ssh_video::timing_ms(slot_start),
                 )?;
+                if let (Some(overlay), Some(transfer)) = (&endpoint.overlay, transfer) {
+                    overlay.record(
+                        (native.as_raw_fd(), surface),
+                        (slot.width, slot.height),
+                        &picture.frame,
+                        transfer,
+                    );
+                }
             }
         }
         if from_app {
@@ -530,11 +710,50 @@ fn requests(
                         write_control(tunnel, &[sent])?;
                     }
                 }
+                if let Some((latch, max_fps)) = paced
+                    && let Some(previous) = last_latch.get(&latch)
+                {
+                    let interval =
+                        Duration::from_nanos(1_000_000_000_u64.div_ceil(u64::from(max_fps.get())));
+                    if let Some(remaining) = interval.checked_sub(previous.elapsed()) {
+                        if ssh_video::timing_enabled() {
+                            eprintln!(
+                                "SSH pace latch surface={latch} wait_ms={:.3}",
+                                remaining.as_secs_f64() * 1000.0,
+                            );
+                        }
+                        std::thread::sleep(remaining);
+                    }
+                }
+                if let Some(release_source) = release_after_pacing {
+                    release_source()?;
+                }
+                if let Some(frame) = action.frame_commit {
+                    // Register the callback before writing the commit, but
+                    // only grant early render credit after the pacing wait.
+                    finish_frame_commit(
+                        native,
+                        state,
+                        native_write,
+                        frame.surface,
+                        frame.has_buffer,
+                    )?;
+                }
                 let transfer = match &packet.payload {
                     Payload::Picture(picture) => ssh_video::timing_start()
                         .map(|start| (start, picture.color.len() + picture.alpha.len())),
                     _ => None,
                 };
+                if let Some(latch) = action.latch {
+                    last_latch.insert(latch, Instant::now());
+                }
+                if let Some(detach) = action.detach {
+                    Packet {
+                        bytes: detach,
+                        payload: Payload::None,
+                    }
+                    .write(tunnel)?;
+                }
                 packet.write(tunnel)?;
                 if let Some((start, bytes)) = transfer {
                     eprintln!(
@@ -552,6 +771,7 @@ fn requests(
                     write_native(native, &wire(1, 1, &[id], Vec::new()).bytes, &[])?;
                 }
             }
+            release_idle_source_buffers(native, state, native_write, &source)?;
         } else {
             let _writer = native_write.lock().map_err(io_error)?;
             if !matches!(packet.payload, Payload::None) {
@@ -565,6 +785,125 @@ fn requests(
             }
         }
     }
+}
+
+fn finish_frame_commit(
+    native: &UnixStream,
+    state: &Mutex<State>,
+    native_write: &Mutex<()>,
+    surface: u32,
+    has_buffer: bool,
+) -> Result<(), String> {
+    let _writer = native_write.lock().map_err(io_error)?;
+    let callbacks =
+        state
+            .lock()
+            .map_err(io_error)?
+            .frames
+            .commit(surface, has_buffer, Instant::now());
+    if !callbacks.is_empty() {
+        let now = (presentation::monotonic()? / 1_000_000) as u32;
+        for callback in callbacks {
+            write_native(native, &wire(callback, 0, &[now], Vec::new()).bytes, &[])?;
+        }
+    }
+    Ok(())
+}
+
+fn native_has_requests(native: &UnixStream) -> Result<bool, String> {
+    let mut ready = libc::pollfd {
+        fd: native.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    loop {
+        let result = unsafe { libc::poll(&mut ready, 1, 0) };
+        if result >= 0 {
+            return Ok(result != 0);
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(io_error(error));
+        }
+    }
+}
+
+fn native_has_complete_request(native: &UnixStream) -> Result<bool, String> {
+    let fd = native.as_raw_fd();
+    let mut available: libc::c_int = 0;
+    if unsafe { libc::ioctl(fd, libc::FIONREAD, &mut available) } < 0 {
+        return Err(io_error(io::Error::last_os_error()));
+    }
+    let mut header = [0; 8];
+    if available < header.len() as libc::c_int {
+        return Ok(false);
+    }
+    loop {
+        // Leave SCM_RIGHTS on the stream for the regular reader.
+        let peeked = unsafe {
+            libc::recv(
+                fd,
+                header.as_mut_ptr().cast(),
+                header.len(),
+                libc::MSG_PEEK | libc::MSG_DONTWAIT,
+            )
+        };
+        if peeked == header.len() as isize {
+            let word = u32::from_ne_bytes(header[4..].try_into().unwrap());
+            return Ok(available as u32 >= word >> 16);
+        }
+        if peeked >= 0 {
+            return Ok(false);
+        }
+        let error = io::Error::last_os_error();
+        match error.kind() {
+            io::ErrorKind::Interrupted => continue,
+            io::ErrorKind::WouldBlock => return Ok(false),
+            _ => return Err(io_error(error)),
+        }
+    }
+}
+
+fn release_idle_source_buffers(
+    native: &UnixStream,
+    state: &Mutex<State>,
+    native_write: &Mutex<()>,
+    source: &SourceRequests,
+) -> Result<(), String> {
+    let bytes = {
+        let mut state = state.lock().map_err(io_error)?;
+        if state.unreleased_dma.is_empty() || native_has_requests(native)? {
+            return Ok(());
+        }
+        // The GPU has finished reading these buffers. Retain any with a
+        // queued reattachment, and release the rest even if their decoded
+        // copies are still displayed. A single-buffer client can then
+        // draw again when it has no further requests queued.
+        let State {
+            pending,
+            committed_dma,
+            unreleased_dma,
+            ..
+        } = &mut *state;
+        let mut bytes = Vec::new();
+        unreleased_dma.retain(|&buffer| {
+            if pending.values().any(
+                |attach| matches!(attach, PendingAttachment::Buffer(attach) if attach.id == buffer),
+            ) || source.references_buffer(buffer)
+            {
+                return true;
+            }
+            bytes.extend(wire(buffer, 0, &[], Vec::new()).bytes);
+            false
+        });
+        committed_dma.retain(|_, buffer| unreleased_dma.contains(buffer));
+        bytes
+    };
+    if bytes.is_empty() {
+        return Ok(());
+    }
+    let _writer = native_write.lock().map_err(io_error)?;
+    write_native(native, &bytes, &[])
 }
 
 fn events(
@@ -673,6 +1012,8 @@ struct Commit {
     attach: Attachment,
     color: Option<ColorDescription>,
     changed_color: bool,
+    unchanged_held_buffer: bool,
+    has_release_callback: bool,
     sync: Option<sync::CommitSync>,
 }
 
@@ -681,6 +1022,23 @@ struct Attachment {
     buffer: Arc<Buffer>,
     x: i32,
     y: i32,
+}
+
+impl Attachment {
+    fn geometry(&self) -> (u32, u32, u32, i32, i32) {
+        (
+            self.buffer.width,
+            self.buffer.height,
+            self.buffer.format,
+            self.x,
+            self.y,
+        )
+    }
+}
+
+enum PendingAttachment {
+    Buffer(Attachment),
+    Detach(Vec<u8>),
 }
 
 #[derive(Default)]
@@ -743,7 +1101,11 @@ struct State<'a> {
     globals: HashMap<u32, (String, u32)>,
     pools: HashMap<u32, Pool>,
     buffers: HashMap<u32, Arc<Buffer>>,
-    pending: HashMap<u32, Attachment>,
+    pending: HashMap<u32, PendingAttachment>,
+    committed_dma: HashMap<u32, u32>,
+    unreleased_dma: HashSet<u32>,
+    pending_release_callbacks: HashSet<u32>,
+    attached_surfaces: HashSet<u32>,
     dma: display::DmaState,
     host: host::Host,
     colors: SurfaceColors,
@@ -756,7 +1118,9 @@ struct State<'a> {
     shared_clock: bool,
     closed: bool,
     presentation: presentation::Clock,
+    feedback: presentation::Feedback,
     frames: presentation::Frames,
+    frame_groups: presentation::PresentationGroups,
     xdg_surfaces: HashMap<u32, u32>,
     rates: HashMap<u32, TransportRate>,
 }
@@ -766,10 +1130,19 @@ struct Request {
     before: Vec<WaylandWireMessage>,
     fds: Vec<OwnedFd>,
     commit: Option<Commit>,
+    detach: Option<Vec<u8>>,
     destroy_surface: Option<u32>,
     local_delete: Option<u32>,
     probe_clock: bool,
-    frame_ready: Vec<u32>,
+    frame_commit: Option<FrameCommit>,
+    latch: Option<u32>,
+}
+
+struct FrameCommit {
+    surface: u32,
+    latch: u32,
+    has_buffer: bool,
+    updates_buffer: bool,
 }
 
 impl<'a> State<'a> {
@@ -784,6 +1157,10 @@ impl<'a> State<'a> {
             pools: HashMap::new(),
             buffers: HashMap::new(),
             pending: HashMap::new(),
+            committed_dma: HashMap::new(),
+            unreleased_dma: HashSet::new(),
+            pending_release_callbacks: HashSet::new(),
+            attached_surfaces: HashSet::new(),
             dma: display::DmaState::default(),
             host: host::Host::default(),
             colors: SurfaceColors::default(),
@@ -796,9 +1173,26 @@ impl<'a> State<'a> {
             shared_clock: false,
             closed: false,
             presentation: presentation::Clock::default(),
+            feedback: presentation::Feedback::default(),
             frames: presentation::Frames::default(),
+            frame_groups: presentation::PresentationGroups::default(),
             xdg_surfaces: HashMap::new(),
             rates: HashMap::new(),
+        }
+    }
+
+    fn frame_latch(&mut self, frame: &FrameCommit, reused: bool) -> Option<u32> {
+        self.frame_groups
+            .commit(frame.surface, frame.updates_buffer && !reused)
+    }
+
+    fn replace_dma(&mut self, surface: u32, attachment: Option<u32>) -> Option<u32> {
+        match attachment {
+            Some(attachment) => {
+                self.unreleased_dma.insert(attachment);
+                self.committed_dma.insert(surface, attachment)
+            }
+            None => self.committed_dma.remove(&surface),
         }
     }
 
@@ -832,10 +1226,12 @@ impl<'a> State<'a> {
             before: Vec::new(),
             fds: Vec::new(),
             commit: None,
+            detach: None,
             destroy_surface: None,
             local_delete: None,
             probe_clock: false,
-            frame_ready: Vec::new(),
+            frame_commit: None,
+            latch: None,
         };
         let mut fds = if from_app {
             take_fds(pending_fds, fd_count(specs))?
@@ -880,8 +1276,14 @@ impl<'a> State<'a> {
             ("wl_surface", "frame", [Arg::NewId(callback)]) if from_app => {
                 self.frames.request(id, *callback);
             }
-            ("wp_presentation", "feedback", _) => {
+            ("wl_surface", "get_release", _) if from_app => {
+                self.pending_release_callbacks.insert(id);
+            }
+            ("wp_presentation", "feedback", [Arg::Object(Some(surface)), Arg::NewId(feedback)]) => {
                 action.probe_clock = from_app && !self.shared_clock;
+                if from_app {
+                    self.feedback.request(*surface, *feedback);
+                }
             }
             (
                 "wl_registry",
@@ -1099,13 +1501,22 @@ impl<'a> State<'a> {
             }
             ("wl_buffer", "destroy", _) => {
                 self.buffers.remove(&id);
-                self.pending.retain(|_, attach| attach.id != id);
+                self.unreleased_dma.remove(&id);
+                self.committed_dma.retain(|_, buffer| *buffer != id);
+                self.pending.retain(|_, attach| {
+                    !matches!(attach, PendingAttachment::Buffer(attach) if attach.id == id)
+                });
             }
             ("wl_surface", "destroy", _) => {
                 action.destroy_surface = Some(id);
                 self.frames.destroy(id);
+                self.frame_groups.destroy_surface(id);
+                self.feedback.destroy_surface(id);
                 self.rates.remove(&id);
                 self.pending.remove(&id);
+                self.pending_release_callbacks.remove(&id);
+                self.attached_surfaces.remove(&id);
+                self.replace_dma(id, None);
                 self.sync.destroy_surface(id);
                 self.traced_colors.remove(&id);
             }
@@ -1118,31 +1529,71 @@ impl<'a> State<'a> {
                         .ok_or("unknown attached wl_buffer")?;
                     self.pending.insert(
                         id,
-                        Attachment {
+                        PendingAttachment::Buffer(Attachment {
                             id: *buffer,
                             buffer: storage,
                             x: *x,
                             y: *y,
-                        },
+                        }),
                     );
-                    action.forward = from_app;
-                } else {
-                    self.pending.remove(&id);
+                    // Forward only the final attachment for the commit. A
+                    // repeated attachment can keep the displayed copy.
+                    action.forward = false;
+                } else if from_app {
+                    self.pending
+                        .insert(id, PendingAttachment::Detach(bytes.to_vec()));
+                    action.forward = false;
                 }
             }
             ("wl_surface", "commit", _) => {
-                let attach = self.pending.remove(&id);
+                let has_release_callback = self.pending_release_callbacks.remove(&id);
+                let attach = match self.pending.remove(&id) {
+                    Some(PendingAttachment::Buffer(attach)) => Some(attach),
+                    Some(PendingAttachment::Detach(bytes)) => {
+                        action.detach = Some(bytes);
+                        None
+                    }
+                    None => None,
+                };
                 if from_app {
-                    action.frame_ready = self.frames.commit(id, attach.is_some(), Instant::now());
+                    let changes_contents = if attach.is_some() {
+                        self.attached_surfaces.insert(id);
+                        true
+                    } else {
+                        action.detach.is_some() && self.attached_surfaces.remove(&id)
+                    };
+                    action.frame_commit = Some(FrameCommit {
+                        surface: id,
+                        latch: self.frame_groups.latch_for(id),
+                        has_buffer: attach.is_some(),
+                        updates_buffer: changes_contents,
+                    });
                 }
                 let sync = self
                     .sync
                     .commit(id, attach.as_ref().map(|a| a.buffer.as_ref()))?;
+                if action.detach.is_some() {
+                    self.replace_dma(id, None);
+                }
                 if let Some(attach) = attach {
                     let color = self.colors.get(id).cloned();
                     let changed_color = from_app && self.traced_colors.get(&id) != Some(&color);
                     if changed_color {
                         self.traced_colors.insert(id, color.clone());
+                    }
+                    let mut unchanged_held_buffer = false;
+                    if from_app {
+                        if sync.is_none() && matches!(attach.buffer.backing, Backing::SourceDma(_))
+                        {
+                            unchanged_held_buffer = self.replace_dma(id, Some(attach.id))
+                                == Some(attach.id)
+                                && attach.x == 0
+                                && attach.y == 0
+                                && !changed_color
+                                && !has_release_callback;
+                        } else {
+                            self.replace_dma(id, None);
+                        }
                     }
                     action.commit = Some(Commit {
                         surface: id,
@@ -1150,8 +1601,30 @@ impl<'a> State<'a> {
                         attach,
                         color,
                         changed_color,
+                        unchanged_held_buffer,
+                        has_release_callback,
                         sync,
                     });
+                }
+            }
+            (
+                "wl_subcompositor",
+                "get_subsurface",
+                [
+                    Arg::NewId(role),
+                    Arg::Object(Some(surface)),
+                    Arg::Object(Some(parent)),
+                ],
+            ) if from_app => {
+                self.frame_groups.create(*role, *surface, *parent);
+            }
+            ("wl_subsurface", name @ ("set_sync" | "set_desync"), []) if from_app => {
+                action.latch = self.frame_groups.sync(id, name == "set_sync");
+            }
+            ("wl_subsurface", "destroy", []) if from_app => {
+                if let Some(surface) = self.frame_groups.destroy_role(id) {
+                    self.attached_surfaces.remove(&surface);
+                    self.replace_dma(surface, None);
                 }
             }
             ("zwp_linux_dmabuf_v1" | "zwp_linux_buffer_params_v1", _, _) => {
@@ -1345,6 +1818,20 @@ impl<'a> State<'a> {
                     bytes[8..12].copy_from_slice(&(libc::CLOCK_MONOTONIC as u32).to_ne_bytes());
                 }
             }
+            GeneratedEvent::WpPresentationFeedbackSyncOutput { .. }
+                if self.feedback.discarded(header.object_id) =>
+            {
+                forward = false;
+            }
+            GeneratedEvent::WpPresentationFeedbackPresented { .. }
+                if self.feedback.finish(header.object_id) =>
+            {
+                forward = false;
+                before.push(wire(header.object_id, 2, &[], Vec::new()));
+            }
+            GeneratedEvent::WpPresentationFeedbackDiscarded => {
+                self.feedback.finish(header.object_id);
+            }
             GeneratedEvent::WpPresentationFeedbackPresented {
                 tv_sec_hi,
                 tv_sec_lo,
@@ -1385,6 +1872,7 @@ impl<'a> State<'a> {
             }
             GeneratedEvent::WlDisplayDeleteId { id } => {
                 self.frames.finish(*id, None);
+                self.feedback.finish(*id);
                 self.objects.remove(id);
                 self.versions.remove(id);
                 self.legacy_transfers.remove(id);
@@ -1451,7 +1939,9 @@ fn shm_request(
 fn extent(width: i32, height: i32) -> Result<(u32, u32), String> {
     if !(1..=4096).contains(&width)
         || !(1..=4096).contains(&height)
-        || i64::from(width) * i64::from(height) > 8_388_608
+        || (width as u32).max(160).next_multiple_of(64) as u64
+            * (height as u32).max(128).next_multiple_of(64) as u64
+            > ssh_video::MAX_CODED_PIXELS
     {
         return Err("SSH Wayland buffer dimensions are out of range".into());
     }
@@ -1492,9 +1982,9 @@ impl Buffer {
         settings: &VideoSettings,
         gpu: &str,
         color: Option<&ColorDescription>,
-        sync: Option<sync::CommitSync>,
+        implicit_sync: bool,
         encoder: &mut ssh_video::BridgeEncoder,
-        release_implicit: impl FnOnce() -> Result<(), String>,
+        release_source: impl FnOnce() -> Result<(), String>,
     ) -> Result<Payload, String> {
         let plane;
         let mut producer_gpu = None;
@@ -1520,7 +2010,7 @@ impl Buffer {
             Backing::DisplayDma(..) => return Err("invalid SSH Wayland source buffer".into()),
         };
         Ok(Payload::Picture(ssh_video::encode_bridge(
-            &settings.request,
+            settings,
             gpu,
             BridgeSource {
                 extent: (self.width, self.height),
@@ -1528,15 +2018,10 @@ impl Buffer {
                 pixels: source,
                 producer_gpu,
                 color,
-                implicit_sync: sync.is_none(),
+                implicit_sync,
             },
-            settings.preserve_alpha,
-            settings.rate_control,
             encoder,
-            || match sync {
-                Some(sync) => sync.release(),
-                None => release_implicit(),
-            },
+            release_source,
         )?))
     }
 
@@ -1846,6 +2331,7 @@ mod tests {
                     end,
                     promote_shm: false,
                     warmup: None,
+                    overlay: None,
                     gpu: None,
                     video: Arc::new(std::sync::RwLock::new(VideoSettings {
                         request: serde_json::from_value(serde_json::json!({"windowId":""}))
@@ -1853,6 +2339,7 @@ mod tests {
                         source_color: None,
                         preserve_alpha: true,
                         rate_control: Default::default(),
+                        max_fps: None,
                     })),
                 })
             };
@@ -2005,6 +2492,233 @@ mod tests {
     }
 
     #[test]
+    fn descriptor_batches_can_span_a_single_wayland_message() -> Result<(), String> {
+        let (sender, receiver) = UnixStream::pair().map_err(io_error)?;
+        let first = memfd(4)?;
+        let second = memfd(8)?;
+        let bytes = wire(4, 0, &[17, 23], Vec::new()).bytes;
+        for (chunk, input) in [(&bytes[..8], &first), (&bytes[8..], &second)] {
+            let fds = (0..28)
+                .map(|_| input.try_clone().map(OwnedFd::from).map_err(io_error))
+                .collect::<Result<Vec<_>, _>>()?;
+            write_native(&sender, chunk, &fds)?;
+        }
+        let mut pending = VecDeque::new();
+        assert_eq!(receive_native(&receiver, &mut pending)?, bytes);
+        assert_eq!(pending.len(), 56);
+        for (index, fd) in pending.into_iter().enumerate() {
+            assert_eq!(
+                File::from(fd).metadata().map_err(io_error)?.len(),
+                if index < 28 { 4 } else { 8 }
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn looks_ahead_to_a_complete_newer_frame_and_keeps_its_requests() -> Result<(), String> {
+        let (native, client) = UnixStream::pair().map_err(io_error)?;
+        let mut source = SourceRequests::default();
+        let attach = wire(2, 1, &[3, 0, 0], Vec::new());
+        let commit = wire(2, 6, &[], Vec::new());
+        write_native(&client, &attach.bytes[..4], &[])?;
+        assert!(!source.superseded(&native, 2, 2)?);
+        assert!(source.queued.is_empty());
+        write_native(&client, &attach.bytes[4..12], &[])?;
+        assert!(!source.superseded(&native, 2, 2)?);
+        assert!(source.queued.is_empty());
+        write_native(&client, &attach.bytes[12..], &[])?;
+        assert!(!source.superseded(&native, 2, 2)?);
+        assert!(source.references_buffer(3));
+        assert_eq!(source.read(&native)?, attach.bytes);
+        write_native(&client, &attach.bytes, &[])?;
+        write_native(&client, &commit.bytes, &[])?;
+        assert!(source.superseded(&native, 2, 2)?);
+        assert!(!source.superseded(&native, 2, 4)?);
+        assert!(!source.superseded(&native, 4, 4)?);
+        assert_eq!(source.read(&native)?, attach.bytes);
+        assert_eq!(source.read(&native)?, commit.bytes);
+        assert!(!source.superseded(&native, 2, 2)?);
+        let detach = wire(2, 1, &[0, 0, 0], Vec::new());
+        write_native(&client, &detach.bytes, &[])?;
+        write_native(&client, &commit.bytes, &[])?;
+        write_native(&client, &attach.bytes, &[])?;
+        write_native(&client, &commit.bytes, &[])?;
+        assert!(!source.superseded(&native, 2, 2)?);
+        source.read(&native)?;
+        source.read(&native)?;
+        source.read(&native)?;
+        source.read(&native)?;
+        let parent = wire(4, 6, &[], Vec::new());
+        write_native(&client, &attach.bytes, &[])?;
+        write_native(&client, &commit.bytes, &[])?;
+        write_native(&client, &parent.bytes, &[])?;
+        assert!(source.superseded(&native, 2, 4)?);
+        Ok(())
+    }
+
+    #[test]
+    fn accepts_a_decorated_4k_surface_within_the_codec_limit() {
+        assert_eq!(extent(3888, 2208).as_ref().ok(), Some(&(3888, 2208)));
+        assert!(extent(4096, 4096).is_err());
+    }
+
+    #[test]
+    fn reattachment_keeps_pixels_only_while_the_source_buffer_is_held() -> Result<(), String> {
+        let mut app = State::new(End::Application, None);
+        for surface in [2, 5] {
+            app.objects.insert(surface, "wl_surface".into());
+        }
+        for buffer in [3, 4] {
+            app.objects.insert(buffer, "wl_buffer".into());
+            app.buffers.insert(
+                buffer,
+                Buffer::new(32, 32, XR24, Backing::SourceDma(Vec::new())),
+            );
+        }
+        let picture = |app: &mut State<'_>, surface, buffer, x| -> Result<bool, String> {
+            let mut fds = VecDeque::new();
+            let attach = app.request(
+                &mut wire(surface, 1, &[buffer, x, 0], Vec::new()).bytes,
+                &mut fds,
+            )?;
+            assert!(!attach.forward);
+            let request = app.request(&mut wire(surface, 6, &[], Vec::new()).bytes, &mut fds)?;
+            assert_eq!(request.detach.is_some(), buffer == 0);
+            Ok(request
+                .commit
+                .is_some_and(|commit| commit.unchanged_held_buffer))
+        };
+        assert!(!picture(&mut app, 2, 3, 0)?);
+        assert!(picture(&mut app, 2, 3, 0)?);
+        let detach = app.request(
+            &mut wire(2, 1, &[0, 0, 0], Vec::new()).bytes,
+            &mut VecDeque::new(),
+        )?;
+        assert!(!detach.forward);
+        assert!(picture(&mut app, 2, 3, 0)?);
+        assert!(!picture(&mut app, 2, 3, 1)?);
+        assert!(!picture(&mut app, 2, 3, 1)?);
+        picture(&mut app, 5, 3, 0)?;
+        picture(&mut app, 2, 4, 0)?;
+        assert_eq!(app.unreleased_dma, HashSet::from([3, 4]));
+        picture(&mut app, 5, 0, 0)?;
+        assert!(!picture(&mut app, 2, 3, 1)?);
+
+        let state = Mutex::new(app);
+        let writer = Mutex::new(());
+        let (native, client) = UnixStream::pair().map_err(io_error)?;
+        client
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .map_err(io_error)?;
+        let mut fds = VecDeque::new();
+        write_native(&client, &wire(2, 1, &[4, 0, 0], Vec::new()).bytes, &[])?;
+        release_idle_source_buffers(&native, &state, &writer, &SourceRequests::default())?;
+        assert_eq!(
+            state.lock().map_err(io_error)?.unreleased_dma,
+            HashSet::from([3, 4])
+        );
+        let mut attach = receive_native(&native, &mut fds)?;
+        state
+            .lock()
+            .map_err(io_error)?
+            .request(&mut attach, &mut fds)?;
+        release_idle_source_buffers(&native, &state, &writer, &SourceRequests::default())?;
+        assert_eq!(
+            state.lock().map_err(io_error)?.unreleased_dma,
+            HashSet::from([4])
+        );
+        let release = read_wayland_wire_message_blocking(&client, 0)?;
+        assert_eq!(release.bytes, wire(3, 0, &[], Vec::new()).bytes);
+        state
+            .lock()
+            .map_err(io_error)?
+            .request(&mut wire(2, 6, &[], Vec::new()).bytes, &mut fds)?;
+        release_idle_source_buffers(&native, &state, &writer, &SourceRequests::default())?;
+        assert!(state.lock().map_err(io_error)?.unreleased_dma.is_empty());
+        let release = read_wayland_wire_message_blocking(&client, 0)?;
+        assert_eq!(release.bytes, wire(4, 0, &[], Vec::new()).bytes);
+        let mut app = state.lock().map_err(io_error)?;
+        assert!(!picture(&mut app, 2, 4, 0)?);
+        Ok(())
+    }
+
+    #[test]
+    fn reattachment_with_a_release_callback_still_sends_the_buffer() -> Result<(), String> {
+        let mut app = State::new(End::Application, None);
+        app.objects.insert(2, "wl_surface".into());
+        app.versions.insert(2, 7);
+        app.objects.insert(3, "wl_buffer".into());
+        app.buffers
+            .insert(3, Buffer::new(32, 32, XR24, Backing::SourceDma(Vec::new())));
+        let mut fds = VecDeque::new();
+        let mut request = |opcode, words: &[u32]| {
+            app.request(&mut wire(2, opcode, words, Vec::new()).bytes, &mut fds)
+        };
+
+        request(1, &[3, 0, 0])?;
+        request(6, &[])?;
+        request(1, &[3, 0, 0])?;
+        assert!(request(11, &[4])?.forward);
+        let action = request(6, &[])?;
+        assert!(action.forward);
+        let commit = action.commit.unwrap();
+        assert!(commit.has_release_callback);
+        assert!(!commit.unchanged_held_buffer);
+        Ok(())
+    }
+
+    #[test]
+    fn caps_only_the_commit_that_latches_synchronized_content() -> Result<(), String> {
+        let mut app = State::new(End::Application, None);
+        for (id, interface) in [
+            (2, "wl_subcompositor"),
+            (3, "wl_surface"),
+            (4, "wl_surface"),
+            (5, "wl_surface"),
+        ] {
+            app.objects.insert(id, interface.into());
+        }
+        app.objects.insert(8, "wl_buffer".into());
+        app.buffers
+            .insert(8, Buffer::new(32, 32, XR24, Backing::SourceDma(Vec::new())));
+        let mut request = |id, opcode, words: &[u32]| {
+            let mut action = app.request(
+                &mut wire(id, opcode, words, Vec::new()).bytes,
+                &mut VecDeque::new(),
+            )?;
+            if let Some(frame) = &action.frame_commit {
+                let reused = action
+                    .commit
+                    .as_ref()
+                    .is_some_and(|commit| commit.unchanged_held_buffer);
+                action.latch = app.frame_latch(frame, reused);
+            }
+            Ok::<_, String>(action)
+        };
+        request(2, 1, &[6, 4, 3])?;
+        request(2, 1, &[7, 5, 4])?;
+        request(7, 5, &[])?; // A desynchronized child inherits a synchronized ancestor.
+        request(5, 1, &[8, 0, 0])?;
+        assert_eq!(request(5, 6, &[])?.latch, None);
+        request(4, 1, &[8, 0, 0])?;
+        assert_eq!(request(4, 6, &[])?.latch, None);
+        assert_eq!(request(3, 6, &[])?.latch, Some(3));
+        assert_eq!(request(3, 6, &[])?.latch, None);
+        request(5, 1, &[8, 0, 0])?;
+        assert_eq!(request(5, 6, &[])?.latch, None);
+        assert_eq!(request(3, 6, &[])?.latch, None);
+
+        request(4, 1, &[0, 0, 0])?;
+        assert_eq!(request(4, 6, &[])?.latch, None);
+        assert_eq!(request(6, 5, &[])?.latch, Some(4));
+        assert_eq!(request(3, 6, &[])?.latch, None);
+        request(5, 1, &[0, 0, 0])?;
+        assert_eq!(request(5, 6, &[])?.latch, Some(5));
+        Ok(())
+    }
+
+    #[test]
     fn no_commit_reaches_the_compositor_without_a_picture() -> Result<(), String> {
         let (tunnel_worker, mut tunnel) = UnixStream::pair().map_err(io_error)?;
         let (native, compositor) = UnixStream::pair().map_err(io_error)?;
@@ -2015,6 +2729,7 @@ mod tests {
         }
         let endpoint = Endpoint {
             warmup: None,
+            overlay: None,
             end: End::Compositor,
             promote_shm: false,
             gpu: None,
@@ -2024,10 +2739,11 @@ mod tests {
                 source_color: None,
                 preserve_alpha: true,
                 rate_control: Default::default(),
+                max_fps: None,
             })),
         };
         let worker = std::thread::spawn(move || relay(&native, &tunnel_worker, &endpoint));
-        let mut version = [0; 14];
+        let mut version = [0; WIRE_VERSION.len()];
         tunnel.read_exact(&mut version).map_err(io_error)?;
         tunnel.write_all(&version).map_err(io_error)?;
         let mut clock = [0; 44];
@@ -2040,7 +2756,7 @@ mod tests {
                 payload: Payload::None,
             }
             .write(&tunnel)?;
-            read_wayland_wire_message_blocking(&compositor, MAX_FDS)
+            read_wayland_wire_message_blocking(&compositor, MAX_PENDING_FDS)
         };
         request(wire(1, 1, &[2], Vec::new()))?;
         for (global, interface, id) in [(3, "wl_compositor", 4), (5, "wl_shm", 6)] {
@@ -2098,21 +2814,26 @@ mod tests {
     fn dma_buf_frames_stay_on_gpu_through_encode_and_presentation() -> Result<(), String> {
         let node =
             std::env::var("WAYLAND_MCP_TEST_GPU").unwrap_or_else(|_| "/dev/dri/renderD128".into());
-        let request = serde_json::from_value(serde_json::json!({
-            "windowId": "", "captureGpu": node, "encodeGpu": node, "decodeGpu": node,
-            "chroma": 420, "bitDepth": 10, "screenContent": false
-        }))
-        .unwrap();
+        let settings = VideoSettings {
+            request: serde_json::from_value(serde_json::json!({
+                "windowId": "", "captureGpu": node, "encodeGpu": node, "decodeGpu": node,
+                "chroma": 420, "bitDepth": 10, "screenContent": false
+            }))
+            .unwrap(),
+            source_color: None,
+            preserve_alpha: true,
+            rate_control: ssh_video::StreamRateControl::Vbr {
+                frame_rate: 60,
+                target_bitrate: Some(3_000_000),
+            },
+            max_fps: None,
+        };
         let (width, height) = (640, 360);
         let source = memfd((width * height * 4) as usize)?;
         let first = display::DisplayBuffer::new(&node, width, height, XR30)?;
         let second = display::DisplayBuffer::new(&node, width, height, XR30)?;
         let mut encoder = ssh_video::BridgeEncoder::default();
         let mut decoder = ssh_video::BridgeDecoder::default();
-        let rate = ssh_video::StreamRateControl::Vbr {
-            frame_rate: 60,
-            target_bitrate: Some(3_000_000),
-        };
         let mut input = BridgePixels::Shm {
             fd: source.as_fd(),
             stride: width * 4,
@@ -2121,7 +2842,7 @@ mod tests {
         let planes = [first.plane(), second.plane()];
         for frame in 0..7 {
             let picture = ssh_video::encode_bridge(
-                &request,
+                &settings,
                 &node,
                 BridgeSource {
                     extent: (width, height),
@@ -2131,8 +2852,6 @@ mod tests {
                     color: None,
                     implicit_sync: true,
                 },
-                true,
-                rate,
                 &mut encoder,
                 || Ok(()),
             )?;
@@ -2154,11 +2873,17 @@ mod tests {
     fn encodes_a_cursor_from_a_nonsealable_wayland_shm_file() -> Result<(), String> {
         let node =
             std::env::var("WAYLAND_MCP_TEST_GPU").unwrap_or_else(|_| "/dev/dri/renderD128".into());
-        let request = serde_json::from_value(serde_json::json!({
-            "windowId": "", "captureGpu": node, "encodeGpu": node, "decodeGpu": node,
-            "chroma": 420, "bitDepth": 8, "screenContent": false
-        }))
-        .map_err(io_error)?;
+        let settings = VideoSettings {
+            request: serde_json::from_value(serde_json::json!({
+                "windowId": "", "captureGpu": node, "encodeGpu": node, "decodeGpu": node,
+                "chroma": 420, "bitDepth": 8, "screenContent": false
+            }))
+            .map_err(io_error)?,
+            source_color: None,
+            preserve_alpha: true,
+            rate_control: Default::default(),
+            max_fps: None,
+        };
         let fd = unsafe { libc::memfd_create(c"test-wayland-cursor".as_ptr(), libc::MFD_CLOEXEC) };
         if fd < 0 {
             return Err(io_error(io::Error::last_os_error()));
@@ -2169,7 +2894,7 @@ mod tests {
             .set_len(u64::from(width * height * 4))
             .map_err(io_error)?;
         let picture = ssh_video::encode_bridge(
-            &request,
+            &settings,
             &node,
             BridgeSource {
                 extent: (width, height),
@@ -2183,8 +2908,6 @@ mod tests {
                 color: None,
                 implicit_sync: true,
             },
-            true,
-            Default::default(),
             &mut ssh_video::BridgeEncoder::default(),
             || Ok(()),
         )?;

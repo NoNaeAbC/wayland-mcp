@@ -667,9 +667,12 @@ async fn connect_ssh(
     backend: &GuiBackendHandle,
 ) -> Result<(crate::ssh_wayland::ConsoleBridge, Value), String> {
     #[derive(serde::Deserialize)]
-    #[serde(deny_unknown_fields)]
+    #[serde(deny_unknown_fields, rename_all = "camelCase")]
     struct Destination {
         host: String,
+        max_fps: Option<std::num::NonZeroU16>,
+        #[serde(default)]
+        debug_overlay: bool,
     }
 
     let destination: Destination =
@@ -678,10 +681,15 @@ async fn connect_ssh(
         return Err("connectSsh requires this MCP server to have a Wayland compositor".into());
     };
     let local = backend.launch_environment()?;
-    let (bridge, environment) =
-        crate::ssh_wayland::ConsoleBridge::connect(&destination.host, local.socket_path)
-            .await
-            .map_err(|error| format!("SSH Wayland connection to {}: {error}", destination.host))?;
+    let (bridge, environment) = crate::ssh_wayland::ConsoleBridge::connect(
+        &destination.host,
+        local.socket_path,
+        backend.compositor_path().await?,
+        destination.max_fps,
+        destination.debug_overlay,
+    )
+    .await
+    .map_err(|error| format!("SSH Wayland connection to {}: {error}", destination.host))?;
     Ok((
         bridge,
         json!({"host": destination.host, "connected": true, "environment": environment}),

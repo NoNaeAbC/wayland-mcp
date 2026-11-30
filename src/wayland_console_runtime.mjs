@@ -681,13 +681,20 @@ An idle SHM surface with no retained pixels must redraw after capture starts.
 configureSshVideo(options) changes video settings for the connected bridge.
 For terminal testing, start the bridge with --ssh-wayland user@host -- bash.
 A bridge started from a terminal uses WAYLAND_MCP_SSH_VIDEO_SOCKET for video
-settings. See Wayland over SSH in the README. configureSshVideo accepts
-chroma, bitDepth, screenContent, captureGpu, encodeGpu, decodeGpu, rateControl, toneMap,
+settings. configureSshVideo accepts
+chroma, bitDepth, screenContent, captureGpu, encodeGpu, decodeGpu, rateControl, maxFps, toneMap,
 toneCurve, exposure, background and sourceColor. The bridge preserves alpha by default.
 rateControl defaults to {mode:"auto"}, which prefers constant quality and uses
 VBR when no compatible configuration supports constant quality. Set
 {mode:"constantQuality",quality:24,frameRate:120} or
 {mode:"vbr",targetBitrate:6000000,frameRate:120} to choose a mode explicitly.
+maxFps caps video updates and the encoder's nominal frame rate.
+Synchronized subsurfaces share their parent's presentation cadence.
+Set a default with connectSsh({host:"user@host",maxFps:60}) or --max-fps 60.
+Omit maxFps to use the launch default, or pass null to remove the cap.
+Set debugOverlay:true in connectSsh, or use --debug-overlay from the terminal.
+configureSshVideo({debugOverlay:true}) toggles the display-host diagnostics on.
+Pass false to hide them. Calls with only debugOverlay keep the video settings.
 Set background to "black" or "checkerboard" to composite it on the GPU.
 Newly encoded buffers use the settings.
 screenshot in window coordinates waits up to 250 ms for new pixels, then returns

@@ -1,18 +1,25 @@
 #include "h265/vulkan_video.hpp"
+#include "h265/frame_vaapi.hpp"
+#include "video_editor/h265/api.hpp"
 #include "h265/vulkan_parameter_sets.hpp"
 #include "vulkan_instance.h"
 
 #include <algorithm>
 #include <array>
+#include <cstdint>
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
+#include <vk_video/vulkan_video_codec_h265std.h>
+#include <vk_video/vulkan_video_codec_h265std_encode.h>
 #include <vulkan/vulkan_core.h>
 
 namespace video_editor::h265::vulkan_video {
@@ -20,6 +27,13 @@ namespace video_editor::h265::vulkan_video {
 		using Status = Result<void>;
 		using enum Media_Error_Code;
 		constexpr VkDeviceSize MAX_UNIT = VkDeviceSize{16} * 1024 * 1024;
+		constexpr std::array COMPUTE_INTEROP_EXTENSIONS{
+			VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME,
+			VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME,
+			VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME,
+			VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME,
+			VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME,
+		};
 		constexpr VkVideoEncodeFeedbackFlagsKHR FEEDBACK =
 			VK_VIDEO_ENCODE_FEEDBACK_BITSTREAM_BUFFER_OFFSET_BIT_KHR |
 			VK_VIDEO_ENCODE_FEEDBACK_BITSTREAM_BYTES_WRITTEN_BIT_KHR;
@@ -88,12 +102,13 @@ namespace video_editor::h265::vulkan_video {
 			std::shared_ptr<visual::Vulkan_Instance> _instance;
 			VkPhysicalDevice _physical{};
 			std::uint32_t _family{};
+			std::uint32_t _compute_family = VK_QUEUE_FAMILY_IGNORED;
 			PFN_vkGetPhysicalDeviceVideoCapabilitiesKHR _video_caps{};
 			PFN_vkGetPhysicalDeviceVideoFormatPropertiesKHR _video_formats{};
 			bool _encode{};
 			bool _yuv444{};
 
-			Status open(const char *path, bool encode) {
+			Status open(const char *path, bool encode, bool shared_compute = false) {
 				struct stat node{};
 				if (stat(path, &node) != 0 || !S_ISCHR(node.st_mode)) {
 					return fail("Vulkan Video requires a DRM render node");
@@ -134,14 +149,25 @@ namespace video_editor::h265::vulkan_video {
 				for (const auto *extension : required_extensions()) {
 					if (!has_extension(extension)) { return fail("DRM device lacks " + std::string(extension)); }
 				}
+				if (shared_compute) {
+					for (const auto *extension : COMPUTE_INTEROP_EXTENSIONS) {
+						if (!has_extension(extension)) { return fail("DRM device lacks " + std::string(extension)); }
+					}
+				}
 				auto features = init_struct<VkPhysicalDeviceFeatures2>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2);
 				auto sync = init_struct<VkPhysicalDeviceSynchronization2Features>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES);
+				auto timeline = init_struct<VkPhysicalDeviceTimelineSemaphoreFeatures>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES);
 				auto yuv444 = init_struct<VkPhysicalDeviceYcbcr2Plane444FormatsFeaturesEXT>(
 					VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_YCBCR_2_PLANE_444_FORMATS_FEATURES_EXT);
 				features.pNext = &sync;
 				if (has_extension(VK_EXT_YCBCR_2PLANE_444_FORMATS_EXTENSION_NAME)) { sync.pNext = &yuv444; }
+				if (shared_compute) {
+					timeline.pNext = sync.pNext;
+					sync.pNext = &timeline;
+				}
 				vkGetPhysicalDeviceFeatures2(_physical, &features);
 				if (!sync.synchronization2) { return fail("DRM device lacks Vulkan synchronization2"); }
+				if (shared_compute && !timeline.timelineSemaphore) { return fail("DRM device lacks Vulkan timeline semaphores"); }
 				_yuv444 = yuv444.ycbcr2plane444Formats;
 
 				vkGetPhysicalDeviceQueueFamilyProperties2(_physical, &count, nullptr);
@@ -154,6 +180,15 @@ namespace video_editor::h265::vulkan_video {
 					video_props[index].pNext = &status_props[index];
 				}
 				vkGetPhysicalDeviceQueueFamilyProperties2(_physical, &count, queue_props.data());
+				if (shared_compute) {
+					for (std::uint32_t index = 0; index < count; ++index) {
+						if (queue_props[index].queueFamilyProperties.queueFlags & VK_QUEUE_COMPUTE_BIT) {
+							_compute_family = index;
+							break;
+						}
+					}
+					if (_compute_family == VK_QUEUE_FAMILY_IGNORED) { return fail("DRM device has no compute queue for capture"); }
+				}
 				const auto operation = encode ? VK_VIDEO_CODEC_OPERATION_ENCODE_H265_BIT_KHR : VK_VIDEO_CODEC_OPERATION_DECODE_H265_BIT_KHR;
 				for (std::uint32_t index = 0; index < count; ++index) {
 					if ((video_props[index].videoCodecOperations & operation) && status_props[index].queryResultStatusSupport &&
@@ -237,16 +272,21 @@ namespace video_editor::h265::vulkan_video {
 			}
 		};
 
-		std::uint32_t probe(const char *path, std::span<const Frame_Format> formats, bool encode, bool vbr = false) {
+		std::uint32_t probe(const char *path, std::span<const Frame_Format> formats, bool encode, bool vbr = false,
+							bool shared_compute = false) {
 			Physical_Device device{};
-			if (formats.size() > 32 || !device.open(path, encode)) { return 0; }
+			if (formats.size() > 32 || !device.open(path, encode, shared_compute)) { return 0; }
 			std::uint32_t supported = 0;
 			for (std::size_t index = 0; index < formats.size(); ++index) {
 				const auto [chroma, depth, scc] = formats[index];
 				if (scc || (chroma != 420 && chroma != 444) || (depth != 8 && depth != 10)) { continue; }
+				if (shared_compute && chroma != 420) { continue; }
 				const Profile profile({.width = 0, .height = 0, .depth = depth, .chroma = chroma}, encode);
 				Capabilities capabilities{};
-				if (capabilities.query(device, profile, vbr)) { supported |= 1U << index; }
+				if (capabilities.query(device, profile, vbr) && (!shared_compute ||
+					(capabilities._common.maxDpbSlots >= 2 && capabilities._h265.maxPPictureL0ReferenceCount))) {
+					supported |= 1U << index;
+				}
 			}
 			return supported;
 		}
@@ -259,6 +299,7 @@ namespace video_editor::h265::vulkan_video {
 			dev_t _node{};
 			VkDevice _device{};
 			VkQueue _queue{};
+			VkQueue _compute_queue{};
 			std::mutex _submit;
 			~Codec_Queue() {
 				if (_device) { vkDestroyDevice(_device, nullptr); }
@@ -266,12 +307,16 @@ namespace video_editor::h265::vulkan_video {
 			Status init() {
 				if (_device) { return {}; }
 				const float priority = 1;
-				auto queues = init_struct<VkDeviceQueueCreateInfo>(VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO);
-				queues.queueFamilyIndex = _family;
-				queues.queueCount = 1;
-				queues.pQueuePriorities = &priority;
+				std::array queues{
+					VkDeviceQueueCreateInfo{.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .pNext = nullptr, .flags = 0,
+						.queueFamilyIndex = _family, .queueCount = 1, .pQueuePriorities = &priority},
+					VkDeviceQueueCreateInfo{.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .pNext = nullptr, .flags = 0,
+						.queueFamilyIndex = _compute_family, .queueCount = 1, .pQueuePriorities = &priority},
+				};
+				const bool shared = _compute_family != VK_QUEUE_FAMILY_IGNORED;
 				const auto required = required_extensions();
 				std::vector extensions(required.begin(), required.end());
+				if (shared) { extensions.insert(extensions.end(), COMPUTE_INTEROP_EXTENSIONS.begin(), COMPUTE_INTEROP_EXTENSIONS.end()); }
 				auto sync = init_struct<VkPhysicalDeviceSynchronization2Features>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES);
 				sync.synchronization2 = VK_TRUE;
 				auto yuv444 = init_struct<VkPhysicalDeviceYcbcr2Plane444FormatsFeaturesEXT>(
@@ -281,43 +326,51 @@ namespace video_editor::h265::vulkan_video {
 					yuv444.ycbcr2plane444Formats = VK_TRUE;
 					sync.pNext = &yuv444;
 				}
+				auto timeline = init_struct<VkPhysicalDeviceTimelineSemaphoreFeatures>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES);
+				if (shared) {
+					timeline.timelineSemaphore = VK_TRUE;
+					timeline.pNext = sync.pNext;
+					sync.pNext = &timeline;
+				}
 				auto create = init_struct<VkDeviceCreateInfo>(VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO);
 				create.pNext = &sync;
-				create.queueCreateInfoCount = 1;
-				create.pQueueCreateInfos = &queues;
+				create.queueCreateInfoCount = shared && _compute_family != _family ? 2 : 1;
+				create.pQueueCreateInfos = queues.data();
 				create.enabledExtensionCount = static_cast<std::uint32_t>(extensions.size());
 				create.ppEnabledExtensionNames = extensions.data();
 				VkDevice device{};
 				VIDEO_VK(vkCreateDevice(_physical, &create, nullptr, &device));
 				_device = device;
 				vkGetDeviceQueue(_device, _family, 0, &_queue);
+				if (shared) { vkGetDeviceQueue(_device, _compute_family, 0, &_compute_queue); }
 				return {};
 			}
 		};
 
-		Result<std::shared_ptr<Codec_Queue>> codec_queue(const char *path, bool encode) {
+		Result<std::shared_ptr<Codec_Queue>> codec_queue(const char *path, bool encode, bool shared_compute) {
 			struct stat node{};
 			if (stat(path, &node) != 0 || !S_ISCHR(node.st_mode)) {
 				return fail("Vulkan Video requires a DRM render node");
 			}
-			thread_local std::array<std::weak_ptr<Codec_Queue>, 2> cached;
+			thread_local std::array<std::weak_ptr<Codec_Queue>, 3> cached;
+			const auto index = shared_compute ? 2 : encode ? 1 : 0;
 			// Video sessions own their parameters, images, and commands. Compatible
 			// sessions keep the device and queue alive when the window resizes.
-			if (auto existing = cached[encode].lock(); existing && existing->_node == node.st_rdev) {
+			if (auto existing = cached[index].lock(); existing && existing->_node == node.st_rdev) {
 				return existing;
 			}
 			auto next = std::make_shared<Codec_Queue>();
-			VIDEO_TRY(next->open(path, encode));
+			VIDEO_TRY(next->open(path, encode, shared_compute));
 			next->_node = node.st_rdev;
-			cached[encode] = next;
+			cached[index] = next;
 			return next;
 		}
 
 		struct Video_Device {
 			std::shared_ptr<Codec_Queue> _hardware;
 
-			Status open(const char *path, bool encode) {
-				auto queue = codec_queue(path, encode);
+			Status open(const char *path, bool encode, bool shared_compute = false) {
+				auto queue = codec_queue(path, encode, shared_compute);
 				if (!queue) { return std::unexpected(std::move(queue.error())); }
 				_hardware = std::move(*queue);
 				return {};
@@ -354,7 +407,7 @@ namespace video_editor::h265::vulkan_video {
 				for (auto memory : _session_memory) { vkFreeMemory(handle(), memory, nullptr); }
 			}
 
-			Status init(const Profile &profile, const Capabilities &caps, Frame_Layout layout) {
+			Status init(const Profile &profile, const Capabilities &caps, Frame_Layout layout, std::uint32_t dpb_slots = 1) {
 				const auto &common = caps._common;
 				if (layout.width < common.minCodedExtent.width || layout.height < common.minCodedExtent.height ||
 					layout.width > common.maxCodedExtent.width || layout.height > common.maxCodedExtent.height) {
@@ -386,7 +439,7 @@ namespace video_editor::h265::vulkan_video {
 				session.pictureFormat = profile._format;
 				session.maxCodedExtent = {.width = layout.width, .height = layout.height};
 				session.referencePictureFormat = profile._format;
-				session.maxDpbSlots = 1;
+				session.maxDpbSlots = dpb_slots;
 				session.maxActiveReferencePictures = 1;
 				session.pStdHeaderVersion = &header;
 				VIDEO_VK(create_session(handle(), &session, nullptr, &_session));
@@ -472,9 +525,19 @@ namespace video_editor::h265::vulkan_video {
 				return {};
 			}
 
-			Status submit() const {
+			Status submit(VkSemaphore wait_for_input = VK_NULL_HANDLE, std::uint64_t ready_value = 0) const {
 				VIDEO_VK(vkEndCommandBuffer(_commands));
 				auto submit = init_struct<VkSubmitInfo>(VK_STRUCTURE_TYPE_SUBMIT_INFO);
+				auto timeline = init_struct<VkTimelineSemaphoreSubmitInfo>(VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO);
+				const VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+				if (wait_for_input) {
+					timeline.waitSemaphoreValueCount = 1;
+					timeline.pWaitSemaphoreValues = &ready_value;
+					submit.pNext = &timeline;
+					submit.waitSemaphoreCount = 1;
+					submit.pWaitSemaphores = &wait_for_input;
+					submit.pWaitDstStageMask = &wait_stage;
+				}
 				submit.commandBufferCount = 1;
 				submit.pCommandBuffers = &_commands;
 				{
@@ -489,16 +552,15 @@ namespace video_editor::h265::vulkan_video {
 				return checked(result, "complete Vulkan Video submission");
 			}
 
-			void begin_video(VkVideoReferenceSlotInfoKHR slot, const void *rate = nullptr, bool preserve_rate = false) {
-				slot.slotIndex = -1;
+			void begin_video(std::span<const VkVideoReferenceSlotInfoKHR> slots, const void *rate = nullptr, bool reset = true) {
 				auto coding = init_struct<VkVideoBeginCodingInfoKHR>(VK_STRUCTURE_TYPE_VIDEO_BEGIN_CODING_INFO_KHR);
 				coding.videoSession = _session;
 				coding.videoSessionParameters = _parameters;
 				coding.pNext = _entered ? rate : nullptr;
-				coding.referenceSlotCount = 1;
-				coding.pReferenceSlots = &slot;
+				coding.referenceSlotCount = static_cast<std::uint32_t>(slots.size());
+				coding.pReferenceSlots = slots.data();
 				_begin_video(_commands, &coding);
-				if (!_entered || !preserve_rate) {
+				if (!_entered || reset) {
 					auto control = init_struct<VkVideoCodingControlInfoKHR>(VK_STRUCTURE_TYPE_VIDEO_CODING_CONTROL_INFO_KHR);
 					control.flags = VK_VIDEO_CODING_CONTROL_RESET_BIT_KHR;
 					if (rate) {
@@ -569,20 +631,22 @@ namespace video_editor::h265::vulkan_video {
 			VkImageLayout _layout = VK_IMAGE_LAYOUT_UNDEFINED;
 			VkPipelineStageFlags2 _stage = VK_PIPELINE_STAGE_2_NONE;
 			VkAccessFlags2 _access = VK_ACCESS_2_NONE;
+			std::uint32_t _layers = 1;
 			~Image() {
 				if (_view) { vkDestroyImageView(_owner.handle(), _view, nullptr); }
 				if (_image) { vkDestroyImage(_owner.handle(), _image, nullptr); }
 				if (_memory) { vkFreeMemory(_owner.handle(), _memory, nullptr); }
 			}
 
-			Status init(const Profile &profile, Frame_Layout layout, VkImageUsageFlags usage) {
+			Status init(const Profile &profile, Frame_Layout layout, VkImageUsageFlags usage, std::uint32_t layers = 1) {
+				_layers = layers;
 				auto create = init_struct<VkImageCreateInfo>(VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO);
 				create.pNext = &profile._list;
 				create.imageType = VK_IMAGE_TYPE_2D;
 				create.format = profile._format;
 				create.extent = {.width = layout.width, .height = layout.height, .depth = 1};
 				create.mipLevels = 1;
-				create.arrayLayers = 1;
+				create.arrayLayers = layers;
 				create.samples = VK_SAMPLE_COUNT_1_BIT;
 				create.tiling = VK_IMAGE_TILING_OPTIMAL;
 				create.usage = usage;
@@ -593,10 +657,10 @@ namespace video_editor::h265::vulkan_video {
 				VIDEO_VK(vkBindImageMemory(_owner.handle(), _image, _memory, 0));
 				auto view = init_struct<VkImageViewCreateInfo>(VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO);
 				view.image = _image;
-				view.viewType = VK_IMAGE_VIEW_TYPE_2D;
+				view.viewType = layers > 1 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
 				view.format = profile._format;
 				view.subresourceRange = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .baseMipLevel = 0, .levelCount = 1,
-					.baseArrayLayer = 0, .layerCount = 1};
+					.baseArrayLayer = 0, .layerCount = layers};
 				return checked(vkCreateImageView(_owner.handle(), &view, nullptr, &_view), "create Vulkan Video image view");
 			}
 
@@ -612,7 +676,7 @@ namespace video_editor::h265::vulkan_video {
 				barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 				barrier.image = _image;
 				barrier.subresourceRange = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .baseMipLevel = 0, .levelCount = 1,
-					.baseArrayLayer = 0, .layerCount = 1};
+					.baseArrayLayer = 0, .layerCount = _layers};
 				auto dependency = init_struct<VkDependencyInfo>(VK_STRUCTURE_TYPE_DEPENDENCY_INFO);
 				dependency.imageMemoryBarrierCount = 1;
 				dependency.pImageMemoryBarriers = &barrier;
@@ -622,9 +686,10 @@ namespace video_editor::h265::vulkan_video {
 				_access = access;
 			}
 
-			[[nodiscard]] VkVideoPictureResourceInfoKHR picture(Frame_Layout layout) const {
+			[[nodiscard]] VkVideoPictureResourceInfoKHR picture(Frame_Layout layout, std::uint32_t layer = 0) const {
 				auto resource = init_struct<VkVideoPictureResourceInfoKHR>(VK_STRUCTURE_TYPE_VIDEO_PICTURE_RESOURCE_INFO_KHR);
 				resource.codedExtent = {.width = layout.width, .height = layout.height};
+				resource.baseArrayLayer = layer;
 				resource.imageViewBinding = _view;
 				return resource;
 			}
@@ -712,7 +777,7 @@ namespace video_editor::h265::vulkan_video {
 			}
 		};
 
-		class Encoder final : public H265_Encode_Context {
+		class Encoder final : public Stream_Encoder {
 			Frame_Layout _layout;
 			Profile _profile;
 			Planes _planes;
@@ -723,6 +788,12 @@ namespace video_editor::h265::vulkan_video {
 			Buffer _upload{._owner = _device}, _readback{._owner = _device}, _bitstream{._owner = _device};
 			PFN_vkCmdEncodeVideoKHR _encode{};
 			std::vector<std::uint8_t> _headers{};
+			std::array<bool, 2> _active_slots{};
+			std::optional<Frame_Id> _previous{};
+			std::int32_t _previous_poc{};
+			VkSemaphore _input_ready{};
+
+			[[nodiscard]] bool predictive() const { return _rate._gop_length > 1; }
 
 			Status parameters() {
 				StdVideoH265ProfileTierLevel tier{};
@@ -735,7 +806,8 @@ namespace video_editor::h265::vulkan_video {
 					return fail("requested frame rate exceeds the Vulkan H.265 profile level");
 				}
 				tier.flags.general_tier_flag = _rate._target_bitrate > 20'000'000;
-				const StdVideoH265DecPicBufMgr dpb{};
+				StdVideoH265DecPicBufMgr dpb{};
+				dpb.max_dec_pic_buffering_minus1[0] = predictive();
 				StdVideoH265VideoParameterSet vps{};
 				vps.flags.vps_temporal_id_nesting_flag = 1;
 				vps.pProfileTierLevel = &tier;
@@ -768,8 +840,10 @@ namespace video_editor::h265::vulkan_video {
 				sps.log2_diff_max_min_luma_coding_block_size =
 					(_caps._h265.ctbSizes & VK_VIDEO_ENCODE_H265_CTB_SIZE_32_BIT_KHR) ? 2 : 3;
 				sps.log2_diff_max_min_luma_transform_block_size = 3;
-				sps.max_transform_hierarchy_depth_inter = 2;
-				sps.max_transform_hierarchy_depth_intra = 2;
+				// Use the full transform split depth down to 4x4 for predictive streams.
+				sps.max_transform_hierarchy_depth_inter = predictive() ?
+					sps.log2_diff_max_min_luma_coding_block_size + 1 : 2;
+				sps.max_transform_hierarchy_depth_intra = predictive() ? 3 : 2;
 				sps.pProfileTierLevel = &tier;
 				sps.pDecPicBufMgr = &dpb;
 				sps.pSequenceParameterSetVui = &vui;
@@ -814,9 +888,16 @@ namespace video_editor::h265::vulkan_video {
 		public:
 			explicit Encoder(Frame_Layout layout, Encode_Rate rate)
 				: _layout(layout), _profile(layout, true), _planes(layout), _rate(rate) {}
-			Status init(const char *path) {
-				VIDEO_TRY(_device.open(path, true));
+			~Encoder() override {
+				if (_input_ready) { vkDestroySemaphore(_device.handle(), _input_ready, nullptr); }
+			}
+
+			Status init(const char *path, bool shared_compute = false) {
+				VIDEO_TRY(_device.open(path, true, shared_compute));
 				VIDEO_TRY(_caps.query(_device.physical(), _profile, _rate._target_bitrate != 0));
+				if (predictive() && (_caps._common.maxDpbSlots < 2 || !_caps._h265.maxPPictureL0ReferenceCount)) {
+					return fail("Vulkan H.265 encoder cannot keep a previous P-picture reference");
+				}
 				const auto max_target = std::min<std::uint64_t>(_caps._encode.maxBitrate, 160'000'000) / 2;
 				if (_rate._target_bitrate > max_target) {
 					if (!_rate._automatic_bitrate || max_target == 0) {
@@ -824,21 +905,58 @@ namespace video_editor::h265::vulkan_video {
 					}
 					_rate._target_bitrate = static_cast<std::uint32_t>(max_target);
 				}
-				VIDEO_TRY(_device.init(_profile, _caps, _layout));
+				const std::uint32_t slots = predictive() ? 2 : 1;
+				VIDEO_TRY(_device.init(_profile, _caps, _layout, slots));
 				_encode = _device.procedure<PFN_vkCmdEncodeVideoKHR>("vkCmdEncodeVideoKHR");
 				if (!_encode) { return fail("Vulkan Video encode command unavailable"); }
 				VIDEO_TRY(parameters());
 				VIDEO_TRY(_source.init(_profile, _layout, ENCODE_SOURCE));
-				VIDEO_TRY(_reconstruction.init(_profile, _layout, ENCODE_DPB));
-				VIDEO_TRY(_upload.init(_planes.size(), VK_BUFFER_USAGE_TRANSFER_SRC_BIT));
+				VIDEO_TRY(_reconstruction.init(_profile, _layout, ENCODE_DPB, slots));
+				if (shared_compute) {
+					auto type = init_struct<VkSemaphoreTypeCreateInfo>(VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO);
+					type.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
+					auto signal = init_struct<VkSemaphoreCreateInfo>(VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO);
+					signal.pNext = &type;
+					VIDEO_VK(vkCreateSemaphore(_device.handle(), &signal, nullptr, &_input_ready));
+				} else {
+					VIDEO_TRY(_upload.init(_planes.size(), VK_BUFFER_USAGE_TRANSFER_SRC_BIT));
+				}
 				const auto size = aligned(MAX_UNIT, _caps._common.minBitstreamBufferSizeAlignment);
 				return _bitstream.init(size, VK_BUFFER_USAGE_VIDEO_ENCODE_DST_BIT_KHR, &_profile._list, true);
 			}
 
 			Result<H265_Encoded_Picture> encode(std::span<const std::uint32_t> words, const H265_Encode_Picture &picture) override {
-				if (!picture.idr_ || picture.type_ != H265_Slice_Type::I || !picture.references_l0_.empty() ||
-					!picture.references_l1_.empty() || words.size() != static_cast<std::size_t>(_layout.width) * _layout.height) {
-					return fail("Vulkan Video encoder requires a complete independent IDR");
+				if (!_upload._mapped || words.size() != static_cast<std::size_t>(_layout.width) * _layout.height) {
+					return fail("Vulkan Video encoder requires a complete input picture");
+				}
+				_planes.write(_upload._mapped, words);
+				return encode_input(_upload._buffer, 0, picture);
+			}
+
+			[[nodiscard]] Compute_Device compute_device() const override {
+				const auto &hardware = *_device._hardware;
+				return {._physical = hardware._physical, ._device = hardware._device, ._queue = hardware._compute_queue,
+					._family = hardware._compute_family, ._encode_family = hardware._family};
+			}
+
+			[[nodiscard]] VkSemaphore input_ready() const override { return _input_ready; }
+
+			Result<H265_Encoded_Picture> encode_buffer(VkBuffer planes, std::uint64_t ready_value,
+					const H265_Encode_Picture &picture) override {
+				if (!_input_ready || !planes || !ready_value) { return fail("Vulkan H.265 requires a prepared GPU buffer"); }
+				return encode_input(planes, ready_value, picture);
+			}
+
+			Result<H265_Encoded_Picture> encode_input(VkBuffer input, std::uint64_t ready_value, const H265_Encode_Picture &picture) {
+				const bool idr = picture.idr_;
+				const auto poc = predictive() ? picture.picture_order_count_ : 0;
+				const bool valid_idr = idr && picture.type_ == H265_Slice_Type::I && picture.references_l0_.empty() && poc == 0;
+				const bool valid_p = !idr && predictive() && picture.type_ == H265_Slice_Type::P &&
+					_previous && picture.references_l0_.size() == 1 &&
+					picture.references_l0_.front().value_ == _previous->value_ && poc > 0 && poc - 1 == _previous_poc;
+				if ((!valid_idr && !valid_p) || !picture.references_l1_.empty() ||
+					(predictive() && (!picture.reference_ || !picture._retained_references.empty()))) {
+					return fail("Vulkan H.265 requires an IDR or a P picture referencing the preceding picture");
 				}
 				const bool vbr = _rate._target_bitrate != 0;
 				const std::int32_t qp = picture.cqp_.value_or(0);
@@ -849,22 +967,42 @@ namespace video_editor::h265::vulkan_video {
 				if (picture.read_reconstruction_ && !_readback._buffer) {
 					VIDEO_TRY(_readback.init(_planes.size(), VK_BUFFER_USAGE_TRANSFER_DST_BIT, nullptr, true));
 				}
-				_planes.write(_upload._mapped, words);
 				VIDEO_TRY(_device.begin());
 				_source.transition(VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
-				const auto regions = _planes.regions();
-				vkCmdCopyBufferToImage(_device._commands, _upload._buffer, _source._image, _source._layout, regions.size(), regions.data());
+				auto regions = _planes.regions();
+				vkCmdCopyBufferToImage(_device._commands, input, _source._image, _source._layout, regions.size(), regions.data());
 				_source.transition(VK_IMAGE_LAYOUT_VIDEO_ENCODE_SRC_KHR, VK_PIPELINE_STAGE_2_VIDEO_ENCODE_BIT_KHR, VK_ACCESS_2_VIDEO_ENCODE_READ_BIT_KHR);
-				_reconstruction.transition(VK_IMAGE_LAYOUT_VIDEO_ENCODE_DPB_KHR, VK_PIPELINE_STAGE_2_VIDEO_ENCODE_BIT_KHR, VK_ACCESS_2_VIDEO_ENCODE_WRITE_BIT_KHR);
+				_reconstruction.transition(VK_IMAGE_LAYOUT_VIDEO_ENCODE_DPB_KHR, VK_PIPELINE_STAGE_2_VIDEO_ENCODE_BIT_KHR,
+					VK_ACCESS_2_VIDEO_ENCODE_READ_BIT_KHR | VK_ACCESS_2_VIDEO_ENCODE_WRITE_BIT_KHR);
 
-				const auto reconstructed = _reconstruction.picture(_layout);
+				const auto index = static_cast<std::uint32_t>(poc) % _reconstruction._layers;
+				const auto reference_index = predictive() ? index ^ 1u : 0u;
+				const auto type = idr ? STD_VIDEO_H265_PICTURE_TYPE_IDR : STD_VIDEO_H265_PICTURE_TYPE_P;
+				const auto reconstructed = _reconstruction.picture(_layout, index);
+				const auto previous = _reconstruction.picture(_layout, reference_index);
 				StdVideoEncodeH265ReferenceInfo reference{};
-				reference.pic_type = STD_VIDEO_H265_PICTURE_TYPE_IDR;
+				reference.pic_type = type;
+				reference.PicOrderCntVal = poc;
 				auto dpb = init_struct<VkVideoEncodeH265DpbSlotInfoKHR>(VK_STRUCTURE_TYPE_VIDEO_ENCODE_H265_DPB_SLOT_INFO_KHR);
 				dpb.pStdReferenceInfo = &reference;
 				auto slot = init_struct<VkVideoReferenceSlotInfoKHR>(VK_STRUCTURE_TYPE_VIDEO_REFERENCE_SLOT_INFO_KHR);
 				slot.pNext = &dpb;
+				slot.slotIndex = static_cast<std::int32_t>(index);
 				slot.pPictureResource = &reconstructed;
+				StdVideoEncodeH265ReferenceInfo previous_reference{};
+				previous_reference.pic_type = _previous_poc == 0 ? STD_VIDEO_H265_PICTURE_TYPE_IDR : STD_VIDEO_H265_PICTURE_TYPE_P;
+				previous_reference.PicOrderCntVal = _previous_poc;
+				auto previous_dpb = init_struct<VkVideoEncodeH265DpbSlotInfoKHR>(VK_STRUCTURE_TYPE_VIDEO_ENCODE_H265_DPB_SLOT_INFO_KHR);
+				previous_dpb.pStdReferenceInfo = &previous_reference;
+				auto previous_slot = init_struct<VkVideoReferenceSlotInfoKHR>(VK_STRUCTURE_TYPE_VIDEO_REFERENCE_SLOT_INFO_KHR);
+				previous_slot.pNext = &previous_dpb;
+				previous_slot.slotIndex = static_cast<std::int32_t>(reference_index);
+				previous_slot.pPictureResource = &previous;
+				std::array bindings{slot, previous_slot,
+					init_struct<VkVideoReferenceSlotInfoKHR>(VK_STRUCTURE_TYPE_VIDEO_REFERENCE_SLOT_INFO_KHR)};
+				bindings[0].slotIndex = -1;
+				bindings[2].slotIndex = slot.slotIndex;
+				const std::size_t binding_count = idr ? 1 : _active_slots[index] ? 3 : 2;
 
 				auto rate = init_struct<VkVideoEncodeRateControlInfoKHR>(VK_STRUCTURE_TYPE_VIDEO_ENCODE_RATE_CONTROL_INFO_KHR);
 				rate.rateControlMode = VK_VIDEO_ENCODE_RATE_CONTROL_MODE_DISABLED_BIT_KHR;
@@ -874,8 +1012,8 @@ namespace video_editor::h265::vulkan_video {
 				auto hevc_rate = init_struct<VkVideoEncodeH265RateControlInfoKHR>(VK_STRUCTURE_TYPE_VIDEO_ENCODE_H265_RATE_CONTROL_INFO_KHR);
 				if (vbr) {
 					hevc_rate.flags = VK_VIDEO_ENCODE_H265_RATE_CONTROL_REGULAR_GOP_BIT_KHR;
-					hevc_rate.gopFrameCount = 1;
-					hevc_rate.idrPeriod = 1;
+					hevc_rate.gopFrameCount = _rate._gop_length;
+					hevc_rate.idrPeriod = _rate._gop_length;
 					hevc_rate.subLayerCount = 1;
 					// NVIDIA requires the codec-specific layer even when QP
 					// bounds and frame sizes are left to the rate controller.
@@ -891,23 +1029,38 @@ namespace video_editor::h265::vulkan_video {
 					rate.virtualBufferSizeInMs = 250;
 					rate.initialVirtualBufferSizeInMs = 125;
 				}
-				_device.begin_video(slot, &rate, vbr);
+				_device.begin_video(std::span(bindings).first(binding_count), &rate, idr && (predictive() || !vbr));
 				StdVideoEncodeH265SliceSegmentHeader slice{};
+				slice.MaxNumMergeCand = 5;
 				slice.flags.first_slice_segment_in_pic_flag = 1;
 				slice.flags.slice_loop_filter_across_slices_enabled_flag = 1;
 				slice.flags.slice_sao_luma_flag =
 					(_caps._h265.stdSyntaxFlags & VK_VIDEO_ENCODE_H265_STD_SAMPLE_ADAPTIVE_OFFSET_ENABLED_FLAG_SET_BIT_KHR) != 0;
 				slice.flags.slice_sao_chroma_flag = slice.flags.slice_sao_luma_flag;
-				slice.slice_type = STD_VIDEO_H265_SLICE_TYPE_I;
+				slice.slice_type = idr ? STD_VIDEO_H265_SLICE_TYPE_I : STD_VIDEO_H265_SLICE_TYPE_P;
 				auto segment = init_struct<VkVideoEncodeH265NaluSliceSegmentInfoKHR>(
 					VK_STRUCTURE_TYPE_VIDEO_ENCODE_H265_NALU_SLICE_SEGMENT_INFO_KHR);
 				segment.constantQp = qp;
 				segment.pStdSliceSegmentHeader = &slice;
 				StdVideoEncodeH265PictureInfo standard{};
 				standard.flags.is_reference = 1;
-				standard.flags.IrapPicFlag = 1;
+				standard.flags.IrapPicFlag = idr;
 				standard.flags.pic_output_flag = 1;
-				standard.pic_type = STD_VIDEO_H265_PICTURE_TYPE_IDR;
+				standard.pic_type = type;
+				standard.PicOrderCntVal = poc;
+				StdVideoEncodeH265ReferenceListsInfo lists{};
+				std::ranges::fill(lists.RefPicList0, STD_VIDEO_H265_NO_REFERENCE_PICTURE);
+				std::ranges::fill(lists.RefPicList1, STD_VIDEO_H265_NO_REFERENCE_PICTURE);
+				standard.pRefLists = &lists;
+				StdVideoH265ShortTermRefPicSet short_term{};
+				const StdVideoEncodeH265LongTermRefPics long_term{};
+				standard.pShortTermRefPicSet = &short_term;
+				standard.pLongTermRefPics = &long_term;
+				if (!idr) {
+					lists.RefPicList0[0] = static_cast<std::uint8_t>(reference_index);
+					short_term.num_negative_pics = 1;
+					short_term.used_by_curr_pic_s0_flag = 1;
+				}
 				auto frame = init_struct<VkVideoEncodeH265PictureInfoKHR>(VK_STRUCTURE_TYPE_VIDEO_ENCODE_H265_PICTURE_INFO_KHR);
 				frame.naluSliceSegmentEntryCount = 1;
 				frame.pNaluSliceSegmentEntries = &segment;
@@ -918,15 +1071,18 @@ namespace video_editor::h265::vulkan_video {
 				encode.dstBufferRange = _bitstream._size;
 				encode.srcPictureResource = _source.picture(_layout);
 				encode.pSetupReferenceSlot = &slot;
+				encode.referenceSlotCount = idr ? 0 : 1;
+				encode.pReferenceSlots = idr ? nullptr : &previous_slot;
 				_encode(_device._commands, &encode);
 				_device.end_video();
 				if (picture.read_reconstruction_) {
 					_reconstruction.transition(VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
+					for (auto &region : regions) { region.imageSubresource.baseArrayLayer = index; }
 					vkCmdCopyImageToBuffer(_device._commands, _reconstruction._image, _reconstruction._layout, _readback._buffer,
 						regions.size(), regions.data());
 				}
 				_device.host_readback();
-				VIDEO_TRY(_device.submit());
+				VIDEO_TRY(_device.submit(_input_ready, ready_value));
 
 				std::array<std::uint32_t, 3> query{};
 				VIDEO_VK(vkGetQueryPoolResults(_device.handle(), _device._query, 0, 1, sizeof(query), query.data(), sizeof(query),
@@ -938,7 +1094,12 @@ namespace video_editor::h265::vulkan_video {
 						std::to_string(static_cast<std::int32_t>(status)) + ", offset " + std::to_string(offset) +
 						", bytes " + std::to_string(size));
 				}
-				auto data = _headers;
+				if (idr) { _active_slots = {}; }
+				_active_slots[index] = true;
+				_previous = picture.frame_;
+				_previous_poc = poc;
+				// The SSH decoder parses each access unit independently.
+				auto data = idr || _input_ready ? _headers : std::vector<std::uint8_t>{};
 				const auto *begin = static_cast<const std::uint8_t *>(_bitstream._mapped) + offset;
 				data.insert(data.end(), begin, begin + size);
 				return H265_Encoded_Picture{
@@ -947,7 +1108,10 @@ namespace video_editor::h265::vulkan_video {
 				};
 			}
 
-			Result<void> release_reference(Frame_Id) override { return {}; }
+			Result<void> release_reference(Frame_Id frame) override {
+				if (_previous && _previous->value_ == frame.value_) { _previous.reset(); }
+				return {};
+			}
 		};
 
 		class Decoder {
@@ -1042,7 +1206,9 @@ namespace video_editor::h265::vulkan_video {
 				auto slot = init_struct<VkVideoReferenceSlotInfoKHR>(VK_STRUCTURE_TYPE_VIDEO_REFERENCE_SLOT_INFO_KHR);
 				slot.pNext = &dpb;
 				slot.pPictureResource = &resource;
-				_device.begin_video(slot);
+				auto binding = slot;
+				binding.slotIndex = -1;
+				_device.begin_video(std::span(&binding, 1));
 
 				StdVideoDecodeH265PictureInfo standard{};
 				standard.flags.IrapPicFlag = 1;
@@ -1086,6 +1252,9 @@ namespace video_editor::h265::vulkan_video {
 	std::uint32_t encode_formats(const char *device, std::span<const Frame_Format> formats, bool vbr) {
 		return probe(device, formats, true, vbr);
 	}
+	std::uint32_t stream_formats(const char *device, std::span<const Frame_Format> formats) {
+		return probe(device, formats, true, true, true);
+	}
 	std::uint32_t decode_formats(const char *device, std::span<const Frame_Format> formats) { return probe(device, formats, false); }
 	Result<std::unique_ptr<H265_Encode_Context>> create_encoder(const char *path, Frame_Layout layout, Encode_Rate rate) {
 		if ((layout.chroma != 420 && layout.chroma != 444) || (layout.depth != 8 && layout.depth != 10)) {
@@ -1093,6 +1262,16 @@ namespace video_editor::h265::vulkan_video {
 		}
 		auto encoder = std::make_unique<Encoder>(layout, rate);
 		VIDEO_TRY(encoder->init(path));
+		return encoder;
+	}
+
+	Result<std::unique_ptr<Stream_Encoder>> create_stream_encoder(const char *path, Frame_Layout layout, Encode_Rate rate) {
+		if (layout.chroma != 420 || (layout.depth != 8 && layout.depth != 10) ||
+			!rate._target_bitrate || rate._gop_length < 2) {
+			return fail("Vulkan streaming requires predictive HEVC 4:2:0 with VBR");
+		}
+		auto encoder = std::make_unique<Encoder>(layout, rate);
+		VIDEO_TRY(encoder->init(path, true));
 		return encoder;
 	}
 
