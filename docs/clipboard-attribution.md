@@ -1,26 +1,19 @@
 # Clipboard routing
 
-Rust tracks the latest trusted input source per client and seat. Physical
-pointer, keyboard and touch input sets it to human. Model injection sets it to
-model, including playback of human recordings. Before any trusted input or
-focus, the source defaults to model.
+Physical input uses the desktop clipboard. Input sent through the MCP uses a
+separate private clipboard, including when it replays a recording of physical
+input. Both selections retain their contents when you switch between physical
+and scripted input. The private clipboard starts empty.
 
-Binding a data device does not send a selection event. Its first trusted input
-or focus establishes readiness and sends the selected actor's current selection,
-including when the actor remains the default model. This prevents clipboard
-callbacks during toolkit initialization and keeps unfocused helper connections
-from receiving unsolicited selection changes. Host focus initializes the source
-to human when there has been no input. Later focus changes preserve the source of
-the last input.
+The latest trusted input to the client and Wayland seat selects the clipboard.
+For example, a physical paste uses the desktop selection and a paste sent by
+`wayland.pressShortcut()` uses the private selection. Delayed clipboard
+requests use the selection active when the app makes the request.
 
-Human clipboard operations use the host-shared selection. Model clipboard
-operations use the independent private selection. Switching actors preserves
-both selections; the private selection is never seeded from the host.
-
-Each operation uses the current source, including delayed requests and requests
-using older offer IDs. Overlap requires no detection, reporting, warnings,
-rejection, transfer UI or special handling. Client-supplied actor labels cannot
-change the source.
+The client receives its first clipboard offer after trusted input or focus.
+Physical desktop focus selects the desktop clipboard when there has been
+no previous input. Once input has arrived, later focus changes preserve the
+selection associated with the last input.
 
 ## JavaScript clipboard access
 
@@ -34,7 +27,7 @@ await wayland.pressShortcut({ windowId, keys: ["CTRL", "v"] });
 ```
 
 `wayland.clipboard.types({windowId})` lists the current MIME types in the
-window's private model selection. Use `read({windowId, mimeType})` for bytes
+window's private clipboard. Use `read({windowId, mimeType})` for bytes
 or `readText({windowId, mimeType})` for UTF-8. Both return `null` when the
 requested format is absent. This works for selections copied by applications
 through model input as well as selections published by JS.
