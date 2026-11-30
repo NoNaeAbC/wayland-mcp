@@ -15,7 +15,9 @@ return await wayland.connectSsh({host: "user@compute.example"});
 ```
 
 The result says `connected: true` after a Wayland check makes the round trip
-over SSH. Copy the path from `environment.WAYLAND_DISPLAY` and use it when
+over SSH. Set `WAYLAND_MCP_SSH_CONFIG=/path/to/ssh_config` in the MCP server's
+launch environment to use a specific OpenSSH configuration file. Copy the path from
+`environment.WAYLAND_DISPLAY` and use it when
 starting the app from a terminal. For example, replace the path below with
 the one you received.
 
@@ -26,8 +28,10 @@ ssh -t user@compute.example 'env -u WAYLAND_SOCKET WAYLAND_DISPLAY=/tmp/wmc-app-
 While the app is running, use `return await wayland.windows()` in the same
 console. The usual capture and input commands work on the forwarded window.
 This MCP handles both capture and input. Use `wayland.disconnectSsh()` to end
-the connection. Connecting to a new host closes the old connection after the
-new one is ready.
+the connection. The bridge sends the forwarded windows a normal Wayland close
+request and briefly keeps relaying frames so applications can exit. The call
+waits for the worker to finish teardown and reports an error if shutdown times
+out. Connecting to a new host closes the old connection after the new one is ready.
 
 ```text
 Wayland server ↔ Wayland MCP (capture and input) ↔ SSH ↔ Wayland MCP ↔ Wayland client
@@ -105,8 +109,8 @@ For 10-bit sources it
 tries SCC when the driver supports it in the selected rate-control mode. Use `--remote-gpu`
 for capture and encoding and `--display-gpu` for local DMA-BUF allocation
 on multi-GPU systems. Both take DRM render-node paths. OpenSSH handles
-configuration and host keys. Use `--ssh-config` to select a configuration
-file.
+configuration and host keys. Use `--ssh-config` in the terminal launcher or
+`WAYLAND_MCP_SSH_CONFIG` in the MCP server's launch environment.
 
 ```js
 return await wayland.configureSshVideo({
@@ -169,8 +173,8 @@ For opaque sRGB DMA-BUFs, the driver can convert directly between RGB and
 encoder or decoder surfaces using VA video processing. The Vulkan shader
 handles other supported layouts. The bridge reads the producer's Wayland
 parametric color description and signals full-range BT.709 YCbCr with sRGB
-transfer. Explicit tone maps apply to FP16 RGB and tagged packed 10-bit HDR
-input. The compositor receives
+transfer. The default tone map applies a highlight knee to HDR in FP16 RGB
+or packed 10-bit RGB. The compositor receives
 the converted SDR buffer, including 10-bit RGB for 10-bit RGB DMA-BUF sources.
 
 Untagged buffers default to sRGB. Use `sourceColor` to supply their color
@@ -300,7 +304,7 @@ Vulkan interprets the committed Wayland color description and assumes sRGB
 with BT.709 primaries for untagged surfaces. It uses linear FP16 BT.2020
 internally and composites alpha over black or a fixed checkerboard. Explicit
 tone maps apply to FP16 RGB and tagged packed 10-bit HDR input. The default
-`auto` applies a highlight knee to tagged FP16 HDR and clips other inputs. Set
+`auto` applies a highlight knee to both HDR formats and clips other inputs. Set
 `toneMap: "curve"` and supply up to 16 ordered
 linear input/output knots with `toneCurve` to define a GPU-evaluated curve. The
 H.265 sequence signals full-range

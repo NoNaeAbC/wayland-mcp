@@ -312,8 +312,11 @@ async fn run_node_session(
                             Ok((connection, None))
                         }
                         "ssh_disconnect" => {
-                            let closed = ssh.take().is_some();
-                            Ok((json!({"closed": closed}), None))
+                            let Some(bridge) = ssh.take() else {
+                                return Ok((json!({"closed": false}), None));
+                            };
+                            bridge.disconnect().await?;
+                            Ok((json!({"closed": true}), None))
                         }
                         "configure_ssh_video" if let Some(bridge) = &ssh => {
                             Ok((bridge.configure(job.args).await?, None))

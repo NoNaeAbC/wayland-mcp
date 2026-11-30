@@ -32,7 +32,7 @@ pub(super) struct Plane {
 impl DmaState {
     pub(super) fn request(
         &mut self,
-        state: &mut State<'_>,
+        state: &mut State,
         request: (&str, &str),
         arguments: &[Arg],
         bytes: &mut [u8],
@@ -101,7 +101,10 @@ impl DmaState {
                     .params
                     .remove(&id)
                     .ok_or("unknown or consumed DMA-BUF params")?;
-                let gpu = state.gpu.ok_or("no render node for SSH Wayland DMA-BUFs")?;
+                let gpu = state
+                    .gpu
+                    .as_deref()
+                    .ok_or("no render node for SSH Wayland DMA-BUFs")?;
                 let backing = if from_app {
                     let [plane] = planes.as_slice() else {
                         return Err("SSH Wayland requires a single-plane RGB DMA-BUF".into());
@@ -143,7 +146,7 @@ impl DmaState {
 
     pub(super) fn event(
         &mut self,
-        state: &mut State<'_>,
+        state: &mut State,
         event: &DecodedWaylandEvent,
         fds: &mut Vec<OwnedFd>,
         before: &mut Vec<WaylandWireMessage>,
@@ -170,7 +173,7 @@ impl DmaState {
             | GeneratedEvent::ZwpLinuxDmabufFeedbackV1TrancheFlags { .. }
             | GeneratedEvent::ZwpLinuxDmabufFeedbackV1TrancheDone => return Ok(false),
             GeneratedEvent::ZwpLinuxDmabufFeedbackV1Done if state.end == End::Application => {
-                *before = feedback(id, state.gpu.ok_or("no application DRM node")?)?;
+                *before = feedback(id, state.gpu.as_deref().ok_or("no application DRM node")?)?;
             }
             GeneratedEvent::ZwpLinuxDmabufV1Format { .. }
             | GeneratedEvent::ZwpLinuxDmabufV1Modifier { .. }
@@ -182,9 +185,10 @@ impl DmaState {
                 ));
                 if self.legacy_events.insert((id, opcode)) {
                     let mut advertised = HashSet::new();
-                    for (format, modifier) in formats(state.gpu.ok_or("no application DRM node")?)?
-                        .iter()
-                        .copied()
+                    for (format, modifier) in
+                        formats(state.gpu.as_deref().ok_or("no application DRM node")?)?
+                            .iter()
+                            .copied()
                     {
                         if opcode == 0 && advertised.insert(format) {
                             before.push(wire(id, 0, &[format], Vec::new()));

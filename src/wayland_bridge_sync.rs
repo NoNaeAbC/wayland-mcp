@@ -41,7 +41,7 @@ impl CommitSync {
         )
     }
 
-    pub(super) fn release(self) -> Result<(), String> {
+    pub(super) fn release(&self) -> Result<(), String> {
         signal_drm_syncobj_handle(
             &self.release.timeline.device,
             self.release.timeline.handle,

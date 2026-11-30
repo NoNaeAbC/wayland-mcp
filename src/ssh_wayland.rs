@@ -1,4 +1,4 @@
-use crate::gui_backend_wayland::bridge::{self, End, Endpoint, overlay::Overlay};
+use crate::gui_backend_wayland::bridge::{self, ClientClose, End, Endpoint, overlay::Overlay};
 use crate::gui_color::ColorDescription;
 use crate::ssh_transport::{quote, stage_executable};
 use crate::ssh_video::{self, VideoSettings};
@@ -16,9 +16,12 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::process::Command;
 use tokio::sync::oneshot;
+use tokio_util::sync::CancellationToken;
 
 pub(crate) const VIDEO_SOCKET_ENV: &str = "WAYLAND_MCP_SSH_VIDEO_SOCKET";
 const MAX_CONFIG_LINE: u64 = 16 * 1024;
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(8);
+const CLOSE_APPLICATIONS: u8 = 1;
 
 #[derive(Default)]
 struct LaunchOptions {
@@ -49,12 +52,17 @@ struct ConsoleReady {
 
 pub(crate) struct ConsoleBridge {
     task: tokio::task::JoinHandle<Result<(), String>>,
+    shutdown: CancellationToken,
     video_control: PathBuf,
 }
 
 impl Drop for ConsoleBridge {
     fn drop(&mut self) {
-        self.task.abort();
+        if self.video_control.as_os_str().is_empty() {
+            self.task.abort();
+        } else {
+            self.shutdown.cancel();
+        }
     }
 }
 
@@ -89,14 +97,17 @@ impl ConsoleBridge {
         let (sender, ready) = oneshot::channel();
         let options = LaunchOptions {
             destination: host.into(),
+            ssh_config: std::env::var_os("WAYLAND_MCP_SSH_CONFIG"),
             local_display: Some(display.into()),
             max_fps,
             overlay_display: Some(compositor_path),
             debug_overlay,
             ..Default::default()
         };
+        let shutdown = CancellationToken::new();
         let mut session = Self {
-            task: tokio::spawn(launch(options, Some(sender))),
+            task: tokio::spawn(launch(options, Some(sender), shutdown.clone())),
+            shutdown,
             video_control: PathBuf::new(),
         };
         let ready = tokio::select! {
@@ -109,6 +120,11 @@ impl ConsoleBridge {
         };
         session.video_control = ready.video_control;
         Ok((session, ready.environment))
+    }
+
+    pub(crate) async fn disconnect(mut self) -> Result<(), String> {
+        self.shutdown.cancel();
+        (&mut self.task).await.map_err(error)?
     }
 
     pub(crate) async fn configure(
@@ -189,12 +205,13 @@ pub(crate) async fn run(mut args: impl Iterator<Item = OsString>) -> Result<(), 
             }
         }
     }
-    launch(options, None).await
+    launch(options, None, CancellationToken::new()).await
 }
 
 async fn launch(
     options: LaunchOptions,
     ready: Option<oneshot::Sender<ConsoleReady>>,
+    shutdown: CancellationToken,
 ) -> Result<(), String> {
     let LaunchOptions {
         destination,
@@ -356,7 +373,16 @@ async fn launch(
                 })
                 .map_err(|_| "SSH Wayland connection was canceled")?;
         }
-        wait_for_lifetime_close(stream).await
+        tokio::select! {
+            result = wait_for_lifetime_close(&mut stream) => result,
+            () = shutdown.cancelled() => {
+                stream.write_u8(CLOSE_APPLICATIONS).await.map_err(error)?;
+                stream.shutdown().await.map_err(error)?;
+                tokio::time::timeout(SHUTDOWN_TIMEOUT, wait_for_lifetime_close(stream))
+                    .await
+                    .map_err(|_| "SSH Wayland worker did not acknowledge shutdown")?
+            }
+        }
     };
     let overlay_run = overlay.run(&overlay_display);
     tokio::pin!(lifetime, overlay_run);
@@ -367,6 +393,13 @@ async fn launch(
             () = &mut overlay_run => unreachable!("overlay watch closes only on shutdown"),
             result = &mut lifetime, if lifetime_open => {
                 result?;
+                if console {
+                    let status = tokio::time::timeout(SHUTDOWN_TIMEOUT, ssh.wait())
+                        .await
+                        .map_err(|_| "SSH Wayland worker did not exit after closing the bridge")?
+                        .map_err(error)?;
+                    return status_message(status);
+                }
                 lifetime_open = false;
             }
             accepted = local.accept() => {
@@ -400,9 +433,10 @@ pub(crate) async fn worker(mut args: impl Iterator<Item = OsString>) -> Result<(
     let lifetime_path = PathBuf::from(format!("/tmp/{name}-lifetime"));
     let _tunnel_cleanup = SocketPath(tunnel.clone());
     let _lifetime_cleanup = SocketPath(lifetime_path.clone());
-    let lifetime = UnixStream::connect(&lifetime_path)
+    let (mut lifetime, mut announce) = UnixStream::connect(&lifetime_path)
         .await
-        .map_err(|error| format!("connect SSH Wayland lifetime socket: {error}"))?;
+        .map_err(|error| format!("connect SSH Wayland lifetime socket: {error}"))?
+        .into_split();
     let gpu = string(
         args.next()
             .ok_or("missing SSH Wayland render node argument")?,
@@ -446,7 +480,6 @@ pub(crate) async fn worker(mut args: impl Iterator<Item = OsString>) -> Result<(
     std::os::unix::fs::symlink(&private_control, &control_path).map_err(error)?;
     let _control_cleanup = SocketPath(control_path.clone());
     let command = args.next();
-    let (lifetime, mut announce) = lifetime.into_split();
     let session = async {
         if report_ready {
             let path = display.clone();
@@ -496,13 +529,19 @@ pub(crate) async fn worker(mut args: impl Iterator<Item = OsString>) -> Result<(
             Ok(())
         }
     };
-    let lifetime = wait_for_lifetime_close(lifetime);
+    let lifetime = lifetime.read_u8();
     tokio::pin!(session, lifetime);
     let mut connections = Connections::default();
     loop {
         tokio::select! {
             result = &mut session => return result,
-            result = &mut lifetime => return result,
+            result = &mut lifetime => {
+                if report_ready && matches!(result, Ok(CLOSE_APPLICATIONS)) {
+                    connections.close_clients().await;
+                    return Ok(());
+                }
+                return lifetime_closed(result);
+            }
             accepted = listener.accept() => {
                 let (stream, _) = accepted.map_err(error)?;
                 connections.start(stream, tunnel.clone(), Arc::clone(&endpoint))?;
@@ -522,7 +561,11 @@ pub(crate) async fn worker(mut args: impl Iterator<Item = OsString>) -> Result<(
 }
 
 async fn wait_for_lifetime_close(mut stream: impl AsyncReadExt + Unpin) -> Result<(), String> {
-    match stream.read_u8().await {
+    lifetime_closed(stream.read_u8().await)
+}
+
+fn lifetime_closed(result: io::Result<u8>) -> Result<(), String> {
+    match result {
         Err(error)
             if matches!(
                 error.kind(),
@@ -538,6 +581,7 @@ async fn wait_for_lifetime_close(mut stream: impl AsyncReadExt + Unpin) -> Resul
 
 struct Connection {
     socket: Arc<StdUnixStream>,
+    close: Option<Arc<ClientClose>>,
     thread: std::thread::JoinHandle<()>,
 }
 
@@ -561,6 +605,8 @@ impl Connections {
         let socket = Arc::new(socket.into_std().map_err(error)?);
         socket.set_nonblocking(false).map_err(error)?;
         let accepted = Arc::clone(&socket);
+        let close = (endpoint.end == End::Application).then(|| Arc::new(ClientClose::default()));
+        let worker_close = close.clone();
         let thread = std::thread::Builder::new()
             .name("wayland-ssh".into())
             .spawn(move || {
@@ -568,9 +614,9 @@ impl Connections {
                     .map_err(error)
                     .and_then(|peer| {
                         if endpoint.end == End::Compositor {
-                            bridge::relay(&peer, &accepted, &endpoint)
+                            bridge::relay(&peer, &accepted, &endpoint, None)
                         } else {
-                            bridge::relay(&accepted, &peer, &endpoint)
+                            bridge::relay(&accepted, &peer, &endpoint, worker_close.as_deref())
                         }
                     });
                 let _ = accepted.shutdown(Shutdown::Both);
@@ -579,8 +625,46 @@ impl Connections {
                 }
             })
             .map_err(error)?;
-        self.0.push(Connection { socket, thread });
+        self.0.push(Connection {
+            socket,
+            close,
+            thread,
+        });
         Ok(())
+    }
+
+    async fn close_clients(&self) {
+        let mut closing = self
+            .0
+            .iter()
+            .filter_map(|connection| Some((connection, connection.close.as_ref()?, false)))
+            .collect::<Vec<_>>();
+        // Vulkan clients may be waiting for a present release. Keep relaying
+        // requests until the close is dispatched and their connection exits.
+        let _ = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                closing.retain_mut(|(connection, close, sent)| {
+                    if connection.thread.is_finished() {
+                        return false;
+                    }
+                    if *sent {
+                        return true;
+                    }
+                    match close.request(&connection.socket) {
+                        Some(requested) => {
+                            *sent = requested;
+                            requested
+                        }
+                        None => true,
+                    }
+                });
+                if closing.is_empty() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
     }
 }
 

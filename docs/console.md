@@ -70,6 +70,11 @@ sequence. Use an application acknowledgment or check the intended visual
 state when the outcome matters. `captureNextFrame` waits for a newer pixel
 commit and times out if the producer stays idle. An idle SHM surface needs
 to redraw when the proxy has no copy and has already released its buffer.
+The same applies when a DMA-BUF window reports that it has no GPU-owned
+render buffer yet. Start observation before a redraw with `actAndCapture`.
+The `capturable` field from `windows()` describes the scene at the time of
+the call. A later commit can make it capturable. If GPU capture slots are
+busy, retry during another redraw or after the competing capture completes.
 To capture a specific rendering child rather than a SHM parent, use
 `screenshot({windowId, surfaceId:30, coordinateSpace:"buffer"})` with a numeric
 surface ID from `windows().subsurfaces`. Explicit surface capture validates
@@ -92,6 +97,9 @@ suppressed.
 `actAndCapture` starts capture observation before invoking its action and releases
 the lease on success or failure. An action that closes the target can return
 `surfaceDisappeared: true` with no image and no capture error.
+The first capture after a click can show the button repaint while its popup
+is still opening. If the popup is absent, use `captureNextFrame` with the
+returned image's `commitSerial` as `afterCommitSerial` and check the result.
 `waitForCommit` holds a scoped observation lease
 while waiting. Targeted input retains capture pixels for its 500 ms render lease,
 so capture can follow a quick update without rereading a released producer buffer.
@@ -317,9 +325,11 @@ inspection. Callbacks run between evaluations, so a script can react to
 events as they arrive.
 
 `onInput({windowId,origin:"human",devices:["pointer"]}, callback)` observes input
-between calls with the same handle lifecycle. Input recording and playback remain
-agent-written JavaScript. Clipboard routing preserves independent human and model
-selections; see [clipboard attribution](clipboard-attribution.md).
+between calls with the same handle lifecycle. The `human` origin covers upstream
+compositor events, including focus and modifier changes that can follow scripted
+input. Filter protocol events by type when recording physical actions. Input
+recording and playback remain agent-written JavaScript. Clipboard routing preserves
+independent human and model selections. See [clipboard attribution](clipboard-attribution.md).
 
 ## D-Bus
 

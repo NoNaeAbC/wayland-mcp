@@ -28,6 +28,10 @@ for MCP transport; diagnostic logging is written to standard error.
 5. Configure `onVisual` predicates, perform input, and inspect returned events.
 6. Terminate the client and confirm that its window disappears.
 
+Keep the app in a foreground process or PTY when your runner reaps detached
+jobs. When titles or app IDs are ambiguous, use the window dimensions to
+identify the target and pass its `window_id` to subsequent calls.
+
 `environment()` validates the listener and socket before returning. Alongside
 `WAYLAND_DISPLAY` and `XDG_RUNTIME_DIR`, it returns `socket_path` and a
 `launch_preflight` object. `endpoint_state: "ready"` proves that the endpoint is
@@ -112,6 +116,7 @@ Wayland surfaces to the proxy. See the [Wayland guide to Xwayland](https://wayla
 | `WAYLAND_MCP_DMABUF_MODE` | Trusted startup negotiation policy: `capture-compatible` filters formats, `transparent` preserves host format/modifier advertisements | capture-compatible |
 | `WAYLAND_MCP_EVAL_TIMEOUT_MS` | JavaScript evaluation timeout in milliseconds | 120000; values are clamped to the supported range |
 | `WAYLAND_MCP_SOCKET` | Proxy socket name inside its private runtime directory | `wayland-mcp-0` |
+| `WAYLAND_MCP_SSH_CONFIG` | OpenSSH configuration file for console `connectSsh()` | OpenSSH defaults |
 | `WAYLAND_MCP_BACKEND_SOCKET` | Host compositor socket name or absolute socket path | The inherited `WAYLAND_DISPLAY`, otherwise `wayland-0` |
 | `WAYLAND_MCP_TRACE` | Enable verbose proxy tracing on standard error | Unset |
 

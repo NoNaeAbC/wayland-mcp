@@ -602,6 +602,7 @@ Close resources with bus.close() or bridge.close().
 Open a Wayland connection over SSH from this console.
   return await wayland.connectSsh({host:"user@host"})
 The result says connected after a Wayland check makes the round trip over SSH.
+Set WAYLAND_MCP_SSH_CONFIG in the MCP server's launch environment to choose an OpenSSH config.
 It includes the environment to use when starting the app on the SSH host.
 For example, if connectSsh for user@host returns
 environment.WAYLAND_DISPLAY = "/tmp/wmc-app-EXAMPLE/wayland", run this in your terminal:
@@ -610,7 +611,8 @@ Use the actual WAYLAND_DISPLAY from the result. Leave the app running while you 
 Use return await wayland.windows() to see the app after it opens. Use the same
 wayland.screenshot(), wayland.click() and other commands you use for local apps.
 This MCP captures frames and sends input. The bridge carries the app's Wayland
-traffic over SSH. Use return await wayland.disconnectSsh() to close the bridge.
+traffic over SSH. Use return await wayland.disconnectSsh() to request window
+closure and wait for the remote worker to finish. A shutdown timeout returns an error.
 Connecting to a new host closes the previous bridge after the new one is ready.
 
 Input helpers explicitly target windowId on every operation, independently of desktop focus.
@@ -664,8 +666,8 @@ Set chroma (for example 444 or "4:4:4") and bitDepth to choose sampling and dept
 to prefer SCC with a range-extension fallback, or set it to pin the profile. Options include
 encodeGpu and decodeGpu (DRM render-node
 paths), qp (0..51), toneMap ("auto", "clip", "knee", "reinhard", "curve"),
-exposure, and background ("black", "checkerboard"). Explicit tone maps apply to FP16 and
-tagged packed 10-bit HDR. A custom curve accepts
+exposure, and background ("black", "checkerboard"). The default "auto" applies
+a highlight knee to tagged FP16 and packed 10-bit HDR. A custom curve accepts
 toneCurve: [[0,0],[1,0.8],[4,1]] in linear reference-white units. The Vulkan
 shader evaluates it. Set afterCommitSerial to require a newer commit, with an
 optional timeoutMs. When the producer omits DRM feedback, captureGpu selects

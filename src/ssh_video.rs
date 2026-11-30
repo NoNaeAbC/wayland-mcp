@@ -616,7 +616,7 @@ impl FrameRequest {
             return ToneMap::Clip;
         }
         match self.tone_map {
-            ToneMap::Auto if hdr && float => ToneMap::Knee,
+            ToneMap::Auto if hdr => ToneMap::Knee,
             ToneMap::Auto => ToneMap::Clip,
             mode => mode,
         }
@@ -2893,10 +2893,7 @@ mod tests {
     }
 
     #[test]
-    fn explicit_tone_mapping_accepts_tagged_packed_hdr_as_well_as_float() {
-        let request =
-            serde_json::from_value::<FrameRequest>(json!({"windowId": "", "toneMap": "knee"}))
-                .unwrap();
+    fn preview_tone_mapping_uses_a_knee_for_tagged_packed_hdr_by_default() {
         let selection = VideoSelection {
             capture_gpu: None,
             plan: EncodePlan::Independent,
@@ -2904,12 +2901,21 @@ mod tests {
             decode_gpu: DECODE.into(),
             format: MAIN,
         };
-        for (fourcc, hdr, mode) in [
-            (b"XR24", true, ToneMap::Clip),
-            (b"XR30", false, ToneMap::Clip),
-            (b"XR30", true, ToneMap::Knee),
-            (b"XB4H", true, ToneMap::Knee),
+        for (requested, fourcc, hdr, mode) in [
+            ("auto", b"XR24", true, ToneMap::Clip),
+            ("auto", b"XR30", false, ToneMap::Clip),
+            ("auto", b"XR30", true, ToneMap::Knee),
+            ("auto", b"XB4H", true, ToneMap::Knee),
+            ("knee", b"XR24", true, ToneMap::Clip),
+            ("knee", b"XR30", false, ToneMap::Clip),
+            ("knee", b"XR30", true, ToneMap::Knee),
+            ("knee", b"XB4H", true, ToneMap::Knee),
+            ("clip", b"XR30", true, ToneMap::Clip),
         ] {
+            let request = serde_json::from_value::<FrameRequest>(
+                json!({"windowId": "", "toneMap": requested}),
+            )
+            .unwrap();
             assert_eq!(
                 request
                     .options(64, 64, u32::from_le_bytes(*fourcc), hdr, &selection)

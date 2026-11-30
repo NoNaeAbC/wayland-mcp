@@ -17,7 +17,7 @@ use std::net::Shutdown;
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::os::unix::net::UnixStream;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 #[path = "wayland_bridge_display.rs"]
@@ -277,10 +277,53 @@ pub(crate) struct Endpoint {
     pub overlay: Option<Arc<overlay::Overlay>>,
 }
 
+struct NativeRelay {
+    state: Mutex<State>,
+    writer: Mutex<()>,
+}
+
+#[derive(Default)]
+pub(crate) struct ClientClose(Mutex<Weak<NativeRelay>>);
+
+impl ClientClose {
+    pub(crate) fn request(&self, native: &UnixStream) -> Option<bool> {
+        let Some(relay) = self.0.lock().ok().and_then(|relay| relay.upgrade()) else {
+            return Some(false);
+        };
+        let _writer = relay.writer.try_lock().ok()?;
+        let mut state = relay.state.try_lock().ok()?;
+        state.closing_apps = true;
+        let mut sent_close = false;
+        for (&id, interface) in &state.objects {
+            if interface != "xdg_toplevel" {
+                continue;
+            }
+            let close = wire(id, 1, &[], Vec::new());
+            let sent = unsafe {
+                libc::send(
+                    native.as_raw_fd(),
+                    close.bytes.as_ptr().cast(),
+                    close.bytes.len(),
+                    libc::MSG_NOSIGNAL | libc::MSG_DONTWAIT,
+                )
+            };
+            if sent != close.bytes.len() as isize {
+                if sent > 0 {
+                    let _ = native.shutdown(Shutdown::Both);
+                }
+                break;
+            }
+            sent_close = true;
+        }
+        Some(sent_close)
+    }
+}
+
 pub(crate) fn relay(
     native: &UnixStream,
     tunnel: &UnixStream,
     endpoint: &Endpoint,
+    close: Option<&ClientClose>,
 ) -> Result<(), String> {
     let mut peer = tunnel;
     peer.write_all(WIRE_VERSION).map_err(io_error)?;
@@ -298,6 +341,7 @@ pub(crate) fn relay(
         tunnel,
         endpoint,
         clock != [0; 44] && clock == peer_clock,
+        close,
     )
 }
 
@@ -306,35 +350,41 @@ fn relay_wayland(
     tunnel: &UnixStream,
     endpoint: &Endpoint,
     shared_clock: bool,
+    close: Option<&ClientClose>,
 ) -> Result<(), String> {
     let mut state = State::new(endpoint.end, endpoint.gpu.as_deref());
     state.shared_clock = shared_clock;
     state.promote_shm = endpoint.promote_shm;
-    let state = Mutex::new(state);
-    let native_write = Mutex::new(());
+    let relay = Arc::new(NativeRelay {
+        state: Mutex::new(state),
+        writer: Mutex::new(()),
+    });
+    if let Some(close) = close {
+        *close.0.lock().map_err(io_error)? = Arc::downgrade(&relay);
+    }
+    let state = &relay.state;
+    let native_write = &relay.writer;
     let tunnel_write = Mutex::new(());
     std::thread::scope(|scope| {
         let requests = scope.spawn(|| {
+            let mut source = SourceRequests::default();
             let result = requests(
                 native,
                 tunnel,
                 endpoint,
-                &state,
-                &native_write,
+                state,
+                native_write,
                 &tunnel_write,
+                &mut source,
             );
             let _ = native.shutdown(Shutdown::Both);
             let _ = tunnel.shutdown(Shutdown::Both);
+            if endpoint.end == End::Application {
+                source.release_queued_commits(native, state)?;
+            }
             result
         });
-        let result = events(
-            native,
-            tunnel,
-            endpoint,
-            &state,
-            &native_write,
-            &tunnel_write,
-        );
+        let result = events(native, tunnel, endpoint, state, native_write, &tunnel_write);
         if let Ok(mut state) = state.lock() {
             state.closed = true;
             state.host.slot_released.notify_all();
@@ -447,6 +497,37 @@ impl SourceRequests {
                 && bytes[8..12] == buffer.to_ne_bytes()
         })
     }
+
+    fn release_queued_commits(
+        &mut self,
+        native: &UnixStream,
+        state: &Mutex<State>,
+    ) -> Result<(), String> {
+        // Linux socket shutdown rejects new requests but leaves received bytes
+        // readable. Retire those commits and any requests read ahead for pacing.
+        loop {
+            let mut bytes = match self.read(native) {
+                Err(error)
+                    if matches!(
+                        error.as_str(),
+                        "backend Wayland stream reached EOF" | "EOF inside Wayland message"
+                    ) =>
+                {
+                    return Ok(());
+                }
+                read => read?,
+            };
+            let action = state
+                .lock()
+                .map_err(io_error)?
+                .request(&mut bytes, &mut self.fds)?;
+            if let Some(sync) = action.commit.and_then(|commit| commit.sync) {
+                // These buffers were never read. Wayland permits their release
+                // even if the producer's acquire point has yet to signal.
+                sync.release()?;
+            }
+        }
+    }
 }
 
 fn fd_count(specs: &[super::GeneratedArgSpec]) -> usize {
@@ -471,12 +552,12 @@ fn requests(
     state: &Mutex<State>,
     native_write: &Mutex<()>,
     tunnel_write: &Mutex<()>,
+    source: &mut SourceRequests,
 ) -> Result<(), String> {
     let from_app = endpoint.end == End::Application;
     let mut encoders = HashMap::<u32, SourceEncoder>::new();
     let mut last_latch = HashMap::<u32, Instant>::new();
     let mut decoders = HashMap::new();
-    let mut source = SourceRequests::default();
     loop {
         let (mut packet, transfer) = if from_app {
             (
@@ -498,9 +579,12 @@ fn requests(
                 _ => return Err("unexpected compositor tunnel control message".into()),
             }
         };
-        let mut action = {
+        let (mut action, closing_apps) = {
             let mut state = state.lock().map_err(io_error)?;
-            state.request(&mut packet.bytes, &mut source.fds)?
+            (
+                state.request(&mut packet.bytes, &mut source.fds)?,
+                state.closing_apps,
+            )
         };
         let mut settings = if from_app && (action.frame_commit.is_some() || action.latch.is_some())
         {
@@ -508,7 +592,10 @@ fn requests(
         } else {
             None
         };
-        let cap = settings.as_ref().and_then(|settings| settings.max_fps);
+        let cap = settings
+            .as_ref()
+            .and_then(|settings| settings.max_fps)
+            .filter(|_| !closing_apps);
         if let Some(surface) = action.destroy_surface {
             encoders.remove(&surface);
             decoders.remove(&surface);
@@ -573,10 +660,16 @@ fn requests(
         if action.forward
             && paced.is_none()
             && let Some(frame) = action.frame_commit.take()
+            && let Err(error) =
+                finish_frame_commit(native, state, native_write, frame.surface, frame.has_buffer)
         {
-            finish_frame_commit(native, state, native_write, frame.surface, frame.has_buffer)?;
+            if let Some(sync) = action.commit.and_then(|commit| commit.sync) {
+                sync.release()?;
+            }
+            return Err(error);
         }
         let mut release_after_pacing = None;
+        let mut attachment = None;
         if let Some(commit) = action.commit {
             let surface = commit.surface;
             if let Some(settings) = settings {
@@ -587,8 +680,11 @@ fn requests(
                     .or(endpoint.gpu.as_deref())
                     .ok_or("no capture render node for SSH Wayland")?;
                 let acquire_start = ssh_video::timing_start();
-                if let Some(sync) = &commit.sync {
-                    sync.wait()?;
+                if let Some(sync) = &commit.sync
+                    && let Err(error) = sync.wait()
+                {
+                    sync.release()?;
+                    return Err(error);
                 }
                 if acquire_start.is_some() {
                     eprintln!(
@@ -614,13 +710,15 @@ fn requests(
                 });
                 let stream = encoders.entry(surface).or_default();
                 let extent = commit.attach.geometry();
-                packet.payload = commit.attach.buffer.encode(
+                let mut source_read_complete = false;
+                let encoded = commit.attach.buffer.encode(
                     &settings,
                     gpu,
                     color,
                     implicit_sync,
                     &mut stream.encoder,
                     || {
+                        source_read_complete = true;
                         if paced.is_none()
                             && let Some(release) = release_source.take()
                         {
@@ -629,18 +727,23 @@ fn requests(
                             Ok(())
                         }
                     },
-                )?;
-                Packet {
-                    bytes: wire(
+                );
+                if encoded.is_err()
+                    && source_read_complete
+                    && let Some(release) = release_source.take()
+                {
+                    release()?;
+                }
+                packet.payload = encoded?;
+                attachment = Some(
+                    wire(
                         surface,
                         1,
                         &[buffer_id, commit.attach.x as u32, commit.attach.y as u32],
                         Vec::new(),
                     )
                     .bytes,
-                    payload: Payload::None,
-                }
-                .write(tunnel)?;
+                );
                 release_after_pacing = release_source;
                 if commit.changed_color && std::env::var_os("WAYLAND_MCP_TRACE").is_some() {
                     let tone_map = settings.request.effective_tone_map(
@@ -754,6 +857,13 @@ fn requests(
                     }
                     .write(tunnel)?;
                 }
+                if let Some(bytes) = attachment {
+                    Packet {
+                        bytes,
+                        payload: Payload::None,
+                    }
+                    .write(tunnel)?;
+                }
                 packet.write(tunnel)?;
                 if let Some((start, bytes)) = transfer {
                     eprintln!(
@@ -771,7 +881,7 @@ fn requests(
                     write_native(native, &wire(1, 1, &[id], Vec::new()).bytes, &[])?;
                 }
             }
-            release_idle_source_buffers(native, state, native_write, &source)?;
+            release_idle_source_buffers(native, state, native_write, source)?;
         } else {
             let _writer = native_write.lock().map_err(io_error)?;
             if !matches!(packet.payload, Payload::None) {
@@ -1092,9 +1202,9 @@ impl LegacyColorIdentities {
     }
 }
 
-struct State<'a> {
+struct State {
     end: End,
-    gpu: Option<&'a str>,
+    gpu: Option<String>,
     promote_shm: bool,
     objects: HashMap<u32, String>,
     versions: HashMap<u32, u32>,
@@ -1117,6 +1227,7 @@ struct State<'a> {
     sync: sync::SourceSync,
     shared_clock: bool,
     closed: bool,
+    closing_apps: bool,
     presentation: presentation::Clock,
     feedback: presentation::Feedback,
     frames: presentation::Frames,
@@ -1145,11 +1256,11 @@ struct FrameCommit {
     updates_buffer: bool,
 }
 
-impl<'a> State<'a> {
-    fn new(end: End, gpu: Option<&'a str>) -> Self {
+impl State {
+    fn new(end: End, gpu: Option<&str>) -> Self {
         Self {
             end,
-            gpu,
+            gpu: gpu.map(str::to_owned),
             promote_shm: false,
             objects: HashMap::from([(1, "wl_display".into())]),
             versions: HashMap::new(),
@@ -1172,6 +1283,7 @@ impl<'a> State<'a> {
             sync: sync::SourceSync::default(),
             shared_clock: false,
             closed: false,
+            closing_apps: false,
             presentation: presentation::Clock::default(),
             feedback: presentation::Feedback::default(),
             frames: presentation::Frames::default(),
@@ -1348,7 +1460,7 @@ impl<'a> State<'a> {
                 _,
             ) if from_app => {
                 self.sync
-                    .request((&interface, name), id, &args, &mut fds, self.gpu)?;
+                    .request((&interface, name), id, &args, &mut fds, self.gpu.as_deref())?;
                 action.forward = false;
                 if name == "destroy" {
                     self.objects.remove(&id);
@@ -1465,7 +1577,7 @@ impl<'a> State<'a> {
                         .globals
                         .values()
                         .any(|(name, version)| name == "zwp_linux_dmabuf_v1" && *version >= 2)
-                    && let Some(gpu) = self.gpu
+                    && let Some(gpu) = self.gpu.as_deref()
                     && let Ok(allocation) = display::DisplayBuffer::new(gpu, width, height, format)
                 {
                     action.forward = false;
@@ -1697,7 +1809,7 @@ impl<'a> State<'a> {
         let surface = self.host.wire_id(commit.surface)?;
         let slot = self
             .host
-            .commit(&commit.attach, &self.globals, self.gpu, before)?;
+            .commit(&commit.attach, &self.globals, self.gpu.as_deref(), before)?;
         before.push(wire(
             surface,
             1,
@@ -2346,10 +2458,10 @@ mod tests {
             let app = endpoint(End::Application)?;
             let host = endpoint(End::Compositor)?;
             let app_worker = std::thread::spawn(move || {
-                relay_wayland(&app_native, &app_tunnel, &app, shared_clock)
+                relay_wayland(&app_native, &app_tunnel, &app, shared_clock, None)
             });
             let host_worker = std::thread::spawn(move || {
-                relay_wayland(&host_native, &host_tunnel, &host, shared_clock)
+                relay_wayland(&host_native, &host_tunnel, &host, shared_clock, None)
             });
             let result = exercise_presentation(&application, &compositor, shared_clock);
             drop(application);
@@ -2576,7 +2688,7 @@ mod tests {
                 Buffer::new(32, 32, XR24, Backing::SourceDma(Vec::new())),
             );
         }
-        let picture = |app: &mut State<'_>, surface, buffer, x| -> Result<bool, String> {
+        let picture = |app: &mut State, surface, buffer, x| -> Result<bool, String> {
             let mut fds = VecDeque::new();
             let attach = app.request(
                 &mut wire(surface, 1, &[buffer, x, 0], Vec::new()).bytes,
@@ -2742,7 +2854,7 @@ mod tests {
                 max_fps: None,
             })),
         };
-        let worker = std::thread::spawn(move || relay(&native, &tunnel_worker, &endpoint));
+        let worker = std::thread::spawn(move || relay(&native, &tunnel_worker, &endpoint, None));
         let mut version = [0; WIRE_VERSION.len()];
         tunnel.read_exact(&mut version).map_err(io_error)?;
         tunnel.write_all(&version).map_err(io_error)?;
@@ -2946,7 +3058,7 @@ mod tests {
         ] {
             state.request(&mut message.bytes, &mut fds)?;
         }
-        let mut picture = |state: &mut State<'_>| {
+        let mut picture = |state: &mut State| {
             let attach = state.request(&mut wire(5, 1, &[7, 0, 0], Vec::new()).bytes, &mut fds)?;
             assert!(!attach.forward);
             let mut commit = state.request(&mut wire(5, 6, &[], Vec::new()).bytes, &mut fds)?;
