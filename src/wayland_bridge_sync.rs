@@ -7,7 +7,7 @@ use crate::ssh_video::bridge_render_nodes;
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::os::fd::OwnedFd;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 struct Timeline {
@@ -58,7 +58,7 @@ struct Surface {
 
 #[derive(Default)]
 pub(super) struct SourceSync {
-    devices: HashMap<String, Arc<File>>,
+    devices: HashMap<String, Weak<File>>,
     timelines: HashMap<u32, Arc<Timeline>>,
     surface_objects: HashMap<u32, u32>,
     surfaces: HashMap<u32, Surface>,
@@ -74,14 +74,10 @@ impl SourceSync {
                 .filter(|node| Some(*node) != preferred),
         );
         for node in nodes {
-            let device = match self.devices.get(node) {
-                Some(device) => Arc::clone(device),
+            let device = match self.devices.get(node).and_then(Weak::upgrade) {
+                Some(device) => device,
                 None => match OpenOptions::new().read(true).write(true).open(node) {
-                    Ok(file) => Arc::clone(
-                        self.devices
-                            .entry(node.to_owned())
-                            .or_insert_with(|| Arc::new(file)),
-                    ),
+                    Ok(file) => Arc::new(file),
                     Err(reason) => {
                         error = format!("{node}: {reason}");
                         continue;
@@ -89,7 +85,11 @@ impl SourceSync {
                 },
             };
             match import_drm_syncobj(&device, fd) {
-                Ok(handle) => return Ok(Timeline { device, handle }),
+                Ok(handle) => {
+                    self.devices
+                        .insert(node.to_owned(), Arc::downgrade(&device));
+                    return Ok(Timeline { device, handle });
+                }
                 Err(reason) => error = format!("{node}: {reason}"),
             }
         }

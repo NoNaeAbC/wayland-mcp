@@ -18,6 +18,7 @@ namespace video_editor::h265 {
 		~Va_Display();
 
 		[[nodiscard]] static Result<std::shared_ptr<Va_Display>> open(const std::filesystem::path &render_node);
+		static void clear_thread_cache();
 		[[nodiscard]] VADisplay get() const { return _display; }
 
 	private:

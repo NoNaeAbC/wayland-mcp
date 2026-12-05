@@ -7,6 +7,7 @@
 #include <cstring>
 #include <drm/drm_fourcc.h>
 #include <fcntl.h>
+#include <filesystem>
 #include <memory>
 #include <new>
 #include <unistd.h>
@@ -18,6 +19,8 @@
 
 namespace video_editor::h265 {
 	namespace {
+		thread_local std::unordered_map<std::filesystem::path, std::shared_ptr<Va_Display>> displays;
+
 		[[nodiscard]] Media_Error va_error(const char *operation, VAStatus status) {
 			return Media_Error{.code_ = Media_Error_Code::VAAPI_SUBMISSION_FAILED,
 							   .byte_offset_ = 0, .bit_offset_ = 0,
@@ -210,7 +213,6 @@ namespace video_editor::h265 {
 	}
 
 	Result<std::shared_ptr<Va_Display>> Va_Display::open(const std::filesystem::path &render_node) {
-		thread_local std::unordered_map<std::filesystem::path, std::shared_ptr<Va_Display>> displays;
 		if (const auto found = displays.find(render_node); found != displays.end()) { return found->second; }
 		auto next = std::shared_ptr<Va_Display>(new Va_Display{});
 		next->_fd = ::open(render_node.c_str(), O_RDWR | O_CLOEXEC);
@@ -222,6 +224,10 @@ namespace video_editor::h265 {
 		if (status != VA_STATUS_SUCCESS) { return std::unexpected(va_error("initialize VA display", status)); }
 		displays.emplace(render_node, next);
 		return next;
+	}
+
+	void Va_Display::clear_thread_cache() {
+		displays.clear();
 	}
 
 	std::uint64_t new_surface_owner() {

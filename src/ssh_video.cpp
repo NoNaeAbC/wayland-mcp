@@ -1254,6 +1254,11 @@ extern "C" void ssh_video_drop_converter(void *pointer) {
 	delete static_cast<Device_Converter *>(pointer);
 }
 
+extern "C" void ssh_video_release_thread_gpu() {
+	cached_converters.clear();
+	hevc::Va_Display::clear_thread_cache();
+}
+
 extern "C" std::uint32_t ssh_video_encode_formats(const char *device, const hevc::Frame_Format *formats,
 												 std::uint32_t count, Video_Rate_Mode rate, bool allow_vulkan) {
 	if (count > 16) { return 0; }
@@ -1294,12 +1299,11 @@ extern "C" int ssh_video_prepare_encoder(const char *device, const Video_Options
 	return ffi_result(prepare(), error);
 }
 
-extern "C" std::uint32_t ssh_video_capture_modifiers(const char *device, std::uint32_t format,
+extern "C" std::uint32_t ssh_video_capture_modifiers(const void *converter, std::uint32_t format,
 													std::uint64_t *modifiers, std::uint32_t capacity) {
-	const auto selected = device_converter(device);
 	const auto vk_format = visual_capture_format(format);
-	if (!selected || vk_format == VK_FORMAT_UNDEFINED) { return 0; }
-	const auto physical = (*selected)->context._physical;
+	if (vk_format == VK_FORMAT_UNDEFINED) { return 0; }
+	const auto physical = static_cast<const Device_Converter *>(converter)->context._physical;
 	VkDrmFormatModifierPropertiesListEXT list{
 		.sType = VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_EXT, .pNext = nullptr,
 		.drmFormatModifierCount = 0, .pDrmFormatModifierProperties = nullptr,

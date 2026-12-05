@@ -596,8 +596,10 @@ fn requests(
             .as_ref()
             .and_then(|settings| settings.max_fps)
             .filter(|_| !closing_apps);
-        if let Some(surface) = action.destroy_surface {
-            encoders.remove(&surface);
+        if let Some(surface) = action.retire_video_surface {
+            if encoders.remove(&surface).is_some() && encoders.is_empty() {
+                ssh_video::release_thread_gpu();
+            }
             decoders.remove(&surface);
             last_latch.remove(&surface);
         }
@@ -649,12 +651,6 @@ fn requests(
                 .feedback
                 .commit(frame.surface, frame.latch, skipped, action.latch.is_some());
             frame.has_buffer &= !skipped;
-            if action.detach.is_some()
-                && let Some(stream) = encoders.get_mut(&frame.surface)
-            {
-                stream.extent = None;
-                stream.can_reuse = false;
-            }
         }
         let paced = action.latch.zip(cap);
         if action.forward
@@ -692,9 +688,6 @@ fn requests(
                         commit.surface,
                         ssh_video::timing_ms(acquire_start),
                     );
-                }
-                if let Some(warmup) = &endpoint.warmup {
-                    warmup.adopt(gpu);
                 }
                 let color = commit.color.as_ref().or(settings.source_color.as_ref());
                 let implicit_sync = commit.sync.is_none();
@@ -1242,7 +1235,7 @@ struct Request {
     fds: Vec<OwnedFd>,
     commit: Option<Commit>,
     detach: Option<Vec<u8>>,
-    destroy_surface: Option<u32>,
+    retire_video_surface: Option<u32>,
     local_delete: Option<u32>,
     probe_clock: bool,
     frame_commit: Option<FrameCommit>,
@@ -1339,7 +1332,7 @@ impl State {
             fds: Vec::new(),
             commit: None,
             detach: None,
-            destroy_surface: None,
+            retire_video_surface: None,
             local_delete: None,
             probe_clock: false,
             frame_commit: None,
@@ -1620,7 +1613,7 @@ impl State {
                 });
             }
             ("wl_surface", "destroy", _) => {
-                action.destroy_surface = Some(id);
+                action.retire_video_surface = Some(id);
                 self.frames.destroy(id);
                 self.frame_groups.destroy_surface(id);
                 self.feedback.destroy_surface(id);
@@ -1651,10 +1644,10 @@ impl State {
                     // Forward only the final attachment for the commit. A
                     // repeated attachment can keep the displayed copy.
                     action.forward = false;
-                } else if from_app {
+                } else {
                     self.pending
                         .insert(id, PendingAttachment::Detach(bytes.to_vec()));
-                    action.forward = false;
+                    action.forward = !from_app;
                 }
             }
             ("wl_surface", "commit", _) => {
@@ -1662,7 +1655,12 @@ impl State {
                 let attach = match self.pending.remove(&id) {
                     Some(PendingAttachment::Buffer(attach)) => Some(attach),
                     Some(PendingAttachment::Detach(bytes)) => {
-                        action.detach = Some(bytes);
+                        // End the stream on both peers so a remap starts a new
+                        // prediction group with no retained reference frames.
+                        action.retire_video_surface = Some(id);
+                        if from_app {
+                            action.detach = Some(bytes);
+                        }
                         None
                     }
                     None => None,

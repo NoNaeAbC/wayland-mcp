@@ -743,6 +743,7 @@ unsafe extern "C" {
     fn ssh_video_create_converter(device: *const c_char) -> *mut c_void;
     fn ssh_video_take_converter(pointer: *mut c_void);
     fn ssh_video_drop_converter(pointer: *mut c_void);
+    fn ssh_video_release_thread_gpu();
     fn ssh_video_encode_formats(
         device: *const c_char,
         formats: *const VideoFormat,
@@ -764,7 +765,7 @@ unsafe extern "C" {
         stream: *mut c_void,
     ) -> i32;
     fn ssh_video_capture_modifiers(
-        device: *const c_char,
+        converter: *const c_void,
         format: u32,
         modifiers: *mut u64,
         capacity: u32,
@@ -890,6 +891,12 @@ struct NativeConverter(std::ptr::NonNull<c_void>);
 // using them before handing them to the request thread for conversion.
 unsafe impl Send for NativeConverter {}
 
+impl NativeConverter {
+    fn new(device: &CStr) -> Option<Self> {
+        std::ptr::NonNull::new(unsafe { ssh_video_create_converter(device.as_ptr()) }).map(Self)
+    }
+}
+
 impl Drop for NativeConverter {
     fn drop(&mut self) {
         unsafe { ssh_video_drop_converter(self.0.as_ptr()) }
@@ -907,17 +914,16 @@ impl ConverterWarmup {
         let (send, receive) = mpsc::sync_channel(1);
         tokio::task::spawn_blocking(move || {
             let started = timing_start();
-            let pointer =
-                std::ptr::NonNull::new(unsafe { ssh_video_create_converter(device.as_ptr()) });
+            let converter = NativeConverter::new(&device);
             if started.is_some() {
                 eprintln!(
                     "SSH GPU warm-up ready={} elapsed_ms={:.3}",
-                    pointer.is_some(),
+                    converter.is_some(),
                     timing_ms(started)
                 );
             }
-            if let Some(pointer) = pointer {
-                let _ = send.send(NativeConverter(pointer));
+            if let Some(converter) = converter {
+                let _ = send.send(converter);
             }
         });
         Some(Self {
@@ -942,21 +948,36 @@ impl ConverterWarmup {
     }
 }
 
-pub(crate) fn capture_modifiers(device: &str, format: u32) -> Vec<u64> {
-    let Ok(device) = CString::new(device) else {
+// Call only on the owning thread, after dropping its bridge streams.
+pub(crate) fn release_thread_gpu() {
+    unsafe { ssh_video_release_thread_gpu() };
+}
+
+pub(crate) fn capture_modifiers(device: &str, formats: &[u32]) -> Vec<(u32, u64)> {
+    let Some(converter) = CString::new(device)
+        .ok()
+        .and_then(|device| NativeConverter::new(&device))
+    else {
         return Vec::new();
     };
-    let mut modifiers = vec![0; 64];
-    let len = unsafe {
-        ssh_video_capture_modifiers(
-            device.as_ptr(),
-            format,
-            modifiers.as_mut_ptr(),
-            modifiers.len() as u32,
-        )
-    };
-    modifiers.truncate(len as usize);
-    modifiers
+    let mut supported = Vec::new();
+    for &format in formats {
+        let mut modifiers = [0; 64];
+        let len = unsafe {
+            ssh_video_capture_modifiers(
+                converter.0.as_ptr(),
+                format,
+                modifiers.as_mut_ptr(),
+                modifiers.len() as u32,
+            )
+        };
+        supported.extend(
+            modifiers[..len as usize]
+                .iter()
+                .map(|&modifier| (format, modifier)),
+        );
+    }
+    supported
 }
 
 fn probe_devices(probe: impl Fn(*const c_char, *const VideoFormat, u32) -> u32) -> CodecDevices {
@@ -1095,8 +1116,11 @@ pub(crate) fn bridge_gpu(requested: &str, settings: &VideoSettings) -> Result<St
         bridge_profile(settings, node, &decoders, |rate, allow_vulkan| {
             local_encoders(Some(rate), allow_vulkan)
         })?;
-        if capture_modifiers(node, u32::from_le_bytes(*b"XR24")).is_empty()
-            && capture_modifiers(node, u32::from_le_bytes(*b"XB24")).is_empty()
+        if capture_modifiers(
+            node,
+            &[u32::from_le_bytes(*b"XR24"), u32::from_le_bytes(*b"XB24")],
+        )
+        .is_empty()
         {
             return Err("no importable RGB DMA-BUF layouts".into());
         }

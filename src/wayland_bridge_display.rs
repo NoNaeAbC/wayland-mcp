@@ -226,20 +226,12 @@ pub(super) fn formats(gpu: &str) -> Result<Formats, String> {
     Ok(cache
         .entry(gpu.to_owned())
         .or_insert_with(|| {
-            Arc::new(
-                [
-                    *b"XR24", *b"AR24", *b"XB24", *b"AB24", *b"XR30", *b"AR30", *b"XB30", *b"AB30",
-                    *b"XB4H", *b"AB4H",
-                ]
-                .into_iter()
-                .flat_map(|format| {
-                    let format = u32::from_le_bytes(format);
-                    ssh_video::capture_modifiers(gpu, format)
-                        .into_iter()
-                        .map(move |modifier| (format, modifier))
-                })
-                .collect(),
-            )
+            let rgb_formats = [
+                *b"XR24", *b"AR24", *b"XB24", *b"AB24", *b"XR30", *b"AR30", *b"XB30", *b"AB30",
+                *b"XB4H", *b"AB4H",
+            ]
+            .map(u32::from_le_bytes);
+            Arc::new(ssh_video::capture_modifiers(gpu, &rgb_formats))
         })
         .clone())
 }

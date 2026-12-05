@@ -455,13 +455,17 @@ pub(crate) async fn worker(mut args: impl Iterator<Item = OsString>) -> Result<(
     }
     let video = default_video(max_fps)?;
     let settings = video.read().map_err(error)?.clone();
-    let gpu = tokio::task::spawn_blocking(move || ssh_video::bridge_gpu(&gpu, &settings))
-        .await
-        .map_err(error)??;
+    let gpu = tokio::task::spawn_blocking(move || {
+        let selected = ssh_video::bridge_gpu(&gpu, &settings);
+        ssh_video::release_thread_gpu();
+        selected
+    })
+    .await
+    .map_err(error)??;
     let endpoint = Arc::new(Endpoint {
         end: End::Application,
         promote_shm: false,
-        warmup: ssh_video::ConverterWarmup::start(&gpu),
+        warmup: None,
         gpu: Some(gpu.clone()),
         video: Arc::clone(&video),
         overlay: None,
@@ -794,7 +798,9 @@ async fn accept_config(
     let value = read_config(&mut stream).await;
     let result = tokio::task::spawn_blocking(move || {
         let config = parse_config(value?, default_max_fps)?;
-        let mut selected = ssh_video::bridge_config(&config, &gpu)?;
+        let selection = ssh_video::bridge_config(&config, &gpu);
+        ssh_video::release_thread_gpu();
+        let mut selected = selection?;
         selected["background"] = if config.preserve_alpha {
             "transparent".into()
         } else {

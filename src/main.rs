@@ -432,16 +432,23 @@ impl Drop for VulkanInstances {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // Keep the driver loaded across client connections. Release the cached
-    // instances after the runtime exits and before the driver's exit handlers.
-    visual_events::cache_vulkan_instances(true);
-    let _instances = VulkanInstances;
-    run()
+    let mut args = std::env::args_os().skip(1).peekable();
+    // The remote forwarding worker can outlive every application. Let its
+    // Vulkan instances die with the last GPU context that uses them.
+    let cache_instances = args
+        .peek()
+        .is_none_or(|flag| flag != "--ssh-wayland-worker");
+    let _instances = cache_instances.then(|| {
+        visual_events::cache_vulkan_instances(true);
+        VulkanInstances
+    });
+    run(args)
 }
 
 #[tokio::main]
-async fn run() -> Result<(), Box<dyn std::error::Error>> {
-    let mut args = std::env::args_os().skip(1);
+async fn run(
+    mut args: impl Iterator<Item = std::ffi::OsString>,
+) -> Result<(), Box<dyn std::error::Error>> {
     match args.next().as_deref() {
         Some(flag) if flag == "--ssh-wayland" => {
             return ssh_wayland::run(args).await.map_err(Into::into);
