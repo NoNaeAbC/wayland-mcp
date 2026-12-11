@@ -93,6 +93,9 @@ const BACKEND_SOCKET_ENV: &str = "WAYLAND_MCP_BACKEND_SOCKET";
 const BACKEND_BOOTSTRAP_REGISTRY_ID: u32 = 2;
 const BACKEND_BOOTSTRAP_CALLBACK_ID: u32 = 3;
 const MAX_BACKEND_EVENTS_PER_DRAIN: usize = 1024;
+// SCM_RIGHTS can carry up to 253 descriptors in one Linux sendmsg. Wayland
+// may deliver them before the protocol messages that consume them.
+const MAX_PROXY_PENDING_FDS: usize = 256;
 const MAX_CONNECTION_HISTORY: usize = 32;
 // Wire support and capability exposure are separate decisions.
 const MANUALLY_SUPPORTED_BACKEND_GLOBALS: &[&str] = &["wl_shm"];
@@ -1116,8 +1119,7 @@ impl WaylandProxyState {
                     // are independent of wl_buffer.release; those uses are copied
                     // only before forwarding a commit, never by this idle path.
                     if session.released_buffers.contains(&buffer_id)
-                        || surface.last_release.is_some()
-                        || surface.last_acquire.is_some()
+                        || surface.buffer_uses_explicit_sync()
                         || session
                             .object_interfaces
                             .get(&buffer_id)
@@ -1544,7 +1546,7 @@ impl WaylandProxyState {
                     .get(&header.object_id)
                     .or_else(|| tracker.cached_surfaces.get(&header.object_id))
                     .or_else(|| tracker.surfaces.get(&header.object_id))?;
-                if !surface.attach_pending && surface.damage.is_empty() {
+                if !surface.updates_buffer_pixels() {
                     if target.is_some() {
                         self.visual.notice(window, "unchangedCommit");
                     }
@@ -1759,9 +1761,7 @@ impl WaylandProxyState {
                     if !matches!(buffer.source, TrackedBufferSource::Dmabuf(_)) {
                         return None;
                     }
-                    // An empty commit does not authorize reading a buffer that
-                    // may already have been released. Keep its owned snapshot.
-                    if !surface.attach_pending && surface.damage.is_empty() {
+                    if !surface.updates_buffer_pixels() {
                         return None;
                     }
                     let acquire = surface
@@ -3282,7 +3282,7 @@ impl WaylandProxyServer {
         } else {
             apply_undecoded_client_tracking(session, &mut message)?;
         }
-        if session.pending_client_fds.len() + message.fds.len() > 256 {
+        if session.pending_client_fds.len() + message.fds.len() > MAX_PROXY_PENDING_FDS {
             return Err("pending client descriptor limit exceeded".into());
         }
         // The proxy may suggest a test size without the host compositor having
@@ -3503,9 +3503,12 @@ impl WaylandProxyServer {
                 continue;
             }
             if let Some(decoded) = event.decoded.as_ref()
-                && self
-                    .clipboard
-                    .host_event(&mut self.sessions, client_id, decoded)?
+                && self.clipboard.host_event(
+                    &mut self.sessions,
+                    client_id,
+                    decoded,
+                    &event.encoded.fds,
+                )?
             {
                 continue;
             }
@@ -3593,7 +3596,7 @@ impl WaylandProxyServer {
         if let Some(event) = decoded.as_ref() {
             if self
                 .clipboard
-                .host_event(&mut self.sessions, client_id, event)?
+                .host_event(&mut self.sessions, client_id, event, &message.fds)?
             {
                 return Ok(WaylandBackendEvent {
                     suppressed: true,
@@ -4227,8 +4230,7 @@ impl WaylandClientSession {
                 continue;
             };
             if self.released_buffers.contains(&buffer)
-                || surface.last_release.is_some()
-                || surface.last_acquire.is_some()
+                || surface.buffer_uses_explicit_sync()
                 || self.object_interfaces.get(&buffer).map(String::as_str) != Some("wl_buffer")
             {
                 continue;
@@ -5789,7 +5791,7 @@ impl WaylandBackendSession {
     fn drain_pending_events(&mut self) -> Result<Vec<WaylandBackendEvent>, String> {
         let mut encoded_events = Vec::new();
         while encoded_events.len() < MAX_BACKEND_EVENTS_PER_DRAIN {
-            let message = match read_wayland_wire_message_blocking(&self.stream, 16) {
+            let message = match read_proxy_wire_message(&self.stream, 0) {
                 Ok(message) => message,
                 Err(err) if is_timeout_error(&err) => break,
                 Err(err) => return Err(err),
@@ -6506,16 +6508,15 @@ impl WaylandFrameTracker {
         }
         surface.color = color;
         if let Some(buffer) = surface.buffer_ref.as_ref() {
-            if surface.attach_pending || !surface.damage.is_empty() {
+            let updates_pixels = surface.updates_buffer_pixels();
+            if updates_pixels {
                 surface.pixel_commit_serial = self.next_commit_serial.saturating_add(1);
             }
             match &buffer.source {
                 TrackedBufferSource::Shm(shm) => {
                     // Only a commit that updates pixels authorizes reading this
                     // use of the client buffer. An empty commit keeps owned pixels.
-                    if (capture_shm || cfg!(test))
-                        && (surface.attach_pending || !surface.damage.is_empty())
-                    {
+                    if updates_pixels && (capture_shm || cfg!(test)) {
                         match shm.read_rgba() {
                             Ok(frame) => {
                                 surface.width = frame.width;
@@ -6528,7 +6529,7 @@ impl WaylandFrameTracker {
                                 surface.capture_error = Some(error);
                             }
                         }
-                    } else if surface.attach_pending || !surface.damage.is_empty() {
+                    } else if updates_pixels {
                         surface.rgba = Arc::default();
                         surface.capture_error = Some(
                             "snapshot_unavailable: SHM surface needs a readable pixel commit during capture"
@@ -6548,7 +6549,7 @@ impl WaylandFrameTracker {
                             }
                             Err(error) => surface.capture_error = Some(error),
                         }
-                    } else if surface.attach_pending || !surface.damage.is_empty() {
+                    } else if updates_pixels {
                         surface.linear_rgba = Arc::new(Vec::new());
                         let _ = dmabuf;
                         surface.capture_error = Some(
@@ -6560,9 +6561,13 @@ impl WaylandFrameTracker {
                 TrackedBufferSource::Unknown => {}
             }
         }
+        let acquire = surface.pending_acquire.take();
+        let release = surface.pending_release.take();
+        if surface.attach_pending {
+            surface.last_acquire = acquire;
+            surface.last_release = release;
+        }
         surface.attach_pending = false;
-        surface.last_acquire = surface.pending_acquire.take();
-        surface.last_release = surface.pending_release.take();
         surface.damage.clear();
         if self.effectively_synchronized(surface_id) {
             self.cached_surfaces.insert(surface_id, surface);
@@ -6864,10 +6869,9 @@ impl WaylandFrameTracker {
         self.subsurface_to_surface.insert(subsurface_id, surface_id);
         self.surface_parent.insert(surface_id, parent_surface_id);
         self.synchronized.insert(surface_id);
-        self.stacking
-            .entry(parent_surface_id)
-            .or_insert_with(|| vec![parent_surface_id])
-            .push(surface_id);
+        // Adding a child and restacking it both modify the parent's pending
+        // state. A later request in this batch may already name the new child.
+        self.pending_stack(parent_surface_id).push(surface_id);
         self.surface_position.entry(surface_id).or_insert((0, 0));
 
         let parent_window_id = self.ensure_window_for_surface(parent_surface_id);
@@ -6892,8 +6896,9 @@ impl WaylandFrameTracker {
                 self.windows.remove(&previous);
             }
             pending.extend(
-                self.stacking
+                self.pending_stacking
                     .get(&surface)
+                    .or_else(|| self.stacking.get(&surface))
                     .into_iter()
                     .flatten()
                     .copied()
@@ -6909,10 +6914,17 @@ impl WaylandFrameTracker {
 
     fn note_subsurface_destroyed(&mut self, subsurface_id: u32) {
         if let Some(surface_id) = self.subsurface_to_surface.remove(&subsurface_id) {
-            self.surface_parent.remove(&surface_id);
+            if let Some(parent) = self.surface_parent.remove(&surface_id) {
+                for stack in [&mut self.stacking, &mut self.pending_stacking] {
+                    if let Some(order) = stack.get_mut(&parent) {
+                        order.retain(|&child| child != surface_id);
+                    }
+                }
+            }
             self.synchronized.remove(&surface_id);
             self.cached_surfaces.remove(&surface_id);
             self.surface_position.remove(&surface_id);
+            self.pending_positions.remove(&surface_id);
         }
     }
 
@@ -6920,6 +6932,15 @@ impl WaylandFrameTracker {
         if let Some(surface_id) = self.subsurface_to_surface.get(&subsurface_id).copied() {
             self.pending_positions.insert(surface_id, (x, y));
         }
+    }
+
+    fn pending_stack(&mut self, parent: u32) -> &mut Vec<u32> {
+        self.pending_stacking.entry(parent).or_insert_with(|| {
+            self.stacking
+                .get(&parent)
+                .cloned()
+                .unwrap_or_else(|| vec![parent])
+        })
     }
 
     fn note_subsurface_stacking(
@@ -6941,12 +6962,7 @@ impl WaylandFrameTracker {
         {
             return Err("subsurface stacking target must be parent or sibling".into());
         }
-        let order = self.pending_stacking.entry(parent).or_insert_with(|| {
-            self.stacking
-                .get(&parent)
-                .cloned()
-                .unwrap_or_else(|| vec![parent])
-        });
+        let order = self.pending_stack(parent);
         order.retain(|id| *id != child);
         let index = order
             .iter()
@@ -7621,6 +7637,16 @@ struct TrackedSurface {
 }
 
 impl TrackedSurface {
+    fn buffer_uses_explicit_sync(&self) -> bool {
+        self.last_acquire.is_some() || self.last_release.is_some()
+    }
+
+    fn updates_buffer_pixels(&self) -> bool {
+        // An explicitly synchronized buffer can be reused after its release
+        // point. Damage without a new attachment has no new acquire point.
+        self.attach_pending || (!self.damage.is_empty() && !self.buffer_uses_explicit_sync())
+    }
+
     fn retained_snapshot_pixels(
         &self,
         snapshot: &crate::visual_events::SnapshotPixels,
@@ -7923,7 +7949,7 @@ fn handle_proxy_client_blocking(
         if shutdown.is_cancelled() {
             break Ok(());
         }
-        match read_wayland_wire_message_blocking(&stream, 16) {
+        match read_proxy_wire_message(&stream, 0) {
             Ok(message) => {
                 let ingested = match runtime.block_on(state.ingest_request(client_id, message)) {
                     Ok(ingested) => ingested,
@@ -8003,7 +8029,7 @@ fn relay_backend_events_blocking(
         if should_stop.load(Ordering::Relaxed) {
             break;
         }
-        let message = match read_wayland_wire_message(&backend_reader, 16) {
+        let message = match read_proxy_wire_message(&backend_reader, libc::MSG_DONTWAIT) {
             Ok(message) => message,
             Err(err) if is_timeout_error(&err) && should_stop.load(Ordering::Relaxed) => break,
             Err(err) if is_timeout_error(&err) => {
@@ -8660,11 +8686,11 @@ fn recv_wayland_wire_message(
     recv_wayland_wire_message_from_fd(stream.as_raw_fd(), expected_size, max_fds)
 }
 
-fn read_wayland_wire_message(
+fn read_proxy_wire_message(
     stream: &StdUnixStream,
-    max_fds: usize,
+    flags: libc::c_int,
 ) -> Result<WaylandWireMessage, String> {
-    read_wayland_wire_message_from_fd(stream.as_raw_fd(), max_fds, libc::MSG_DONTWAIT)
+    read_wayland_wire_message_from_fd(stream.as_raw_fd(), MAX_PROXY_PENDING_FDS, flags)
 }
 
 fn recv_wayland_wire_message_from_fd(
@@ -10804,7 +10830,7 @@ mod tests {
         assert_ne!(session.object_generations[&10], generation);
         drop(locked);
         for _ in 0..5 {
-            read_wayland_wire_message(&reader, 16)?;
+            read_proxy_wire_message(&reader, libc::MSG_DONTWAIT)?;
         }
         state.input.stop(subscription.id, "test_done")?;
         Ok(())
@@ -11023,6 +11049,32 @@ mod tests {
             ));
         }
         Ok(unsafe { OwnedFd::from_raw_fd(duplicated) })
+    }
+
+    #[test]
+    fn proxy_reader_accepts_batched_dmabuf_descriptors() -> Result<(), String> {
+        let (sender, receiver) = StdUnixStream::pair().map_err(|error| error.to_string())?;
+        let buffer = tempfile::tempfile().map_err(|error| error.to_string())?;
+        let mut requests = Vec::new();
+        let mut fds = Vec::new();
+        // libwayland may flush 28 SCM_RIGHTS descriptors together, before
+        // the reader reaches the DMA-BUF add requests that consume them.
+        for id in 2..30 {
+            requests.extend(encode_u32_message(id, 1, &[0, 0, 11_520, 0, 0]));
+            fds.push(duplicate_file_fd(&buffer)?);
+        }
+        send_wayland_wire_message(&sender, &requests, &fds)?;
+
+        let first = read_proxy_wire_message(&receiver, 0)?;
+        assert_eq!(first.bytes, encode_u32_message(2, 1, &[0, 0, 11_520, 0, 0]));
+        assert_eq!(first.fds.len(), fds.len());
+        let second = read_proxy_wire_message(&receiver, 0)?;
+        assert_eq!(
+            second.bytes,
+            encode_u32_message(3, 1, &[0, 0, 11_520, 0, 0])
+        );
+        assert!(second.fds.is_empty());
+        Ok(())
     }
 
     #[test]
@@ -11504,6 +11556,80 @@ mod tests {
             .await
             .unwrap_err();
         assert!(error.contains("timed out"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn idle_capture_does_not_reimport_explicit_dmabuf_without_new_attachment()
+    -> Result<(), String> {
+        let (state, window) = screenshot_refresh_fixture()?;
+        let client = WaylandClientId(1);
+        {
+            let file = tempfile::tempfile().map_err(|error| error.to_string())?;
+            let mut inner = state.inner.lock().await;
+            let session = inner.sessions.get_mut(&client).unwrap();
+            session.object_interfaces.insert(21, "wl_buffer".into());
+            let tracker = &mut session.frame_tracker;
+            tracker.note_dmabuf_params_created(20);
+            tracker.note_dmabuf_plane(
+                20,
+                TrackedDmabufPlane {
+                    fd: duplicate_file_fd(&file)?,
+                    plane_idx: 0,
+                    offset: 0,
+                    stride: 4,
+                    modifier: 0,
+                },
+            )?;
+            tracker.note_dmabuf_create_immed(20, 21, 1, 1, 0x34324241, 0)?;
+            tracker.note_syncobj_surface_created(40, Some(10));
+            tracker.note_syncobj_timeline_imported(41, duplicate_file_fd(&file)?);
+            tracker.set_surface_buffer(10, Some(21));
+            tracker.note_syncobj_acquire_point(40, Some(41), 7)?;
+            tracker.note_syncobj_release_point(40, Some(41), 9)?;
+            tracker.commit_surface(10);
+            // The producer can reuse this buffer after its timeline signals.
+            // An empty commit supplies neither a new buffer nor a new acquire.
+            tracker.commit_surface(10);
+        }
+
+        for damage in [false, true] {
+            if damage {
+                let mut inner = state.inner.lock().await;
+                let tracker = &mut inner.sessions.get_mut(&client).unwrap().frame_tracker;
+                let pixels = tracker.surfaces[&10].pixel_commit_serial;
+                tracker.add_damage(
+                    10,
+                    DamageRect {
+                        x: 0,
+                        y: 0,
+                        width: 1,
+                        height: 1,
+                    },
+                );
+                tracker.commit_surface(10);
+                assert_eq!(tracker.surfaces[&10].pixel_commit_serial, pixels);
+            }
+            let result = state
+                .screenshot_png(
+                    GuiScreenshotRequest {
+                        window_id: Some(window.clone()),
+                    },
+                    false,
+                )
+                .await;
+            assert_eq!(
+                result.unwrap_err(),
+                "snapshot_unavailable: no GPU-owned render buffer yet",
+            );
+        }
+
+        let mut inner = state.inner.lock().await;
+        let tracker = &mut inner.sessions.get_mut(&client).unwrap().frame_tracker;
+        tracker.note_syncobj_surface_destroyed(40);
+        tracker.set_surface_buffer(10, Some(21));
+        tracker.commit_surface(10);
+        assert!(!tracker.surfaces[&10].buffer_uses_explicit_sync());
         Ok(())
     }
 

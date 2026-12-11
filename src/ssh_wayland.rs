@@ -20,8 +20,36 @@ use tokio_util::sync::CancellationToken;
 
 pub(crate) const VIDEO_SOCKET_ENV: &str = "WAYLAND_MCP_SSH_VIDEO_SOCKET";
 const MAX_CONFIG_LINE: u64 = 16 * 1024;
+const SSH_WAYLAND_OPEN_FILES: libc::rlim_t = 65_536;
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(8);
 const CLOSE_APPLICATIONS: u8 = 1;
+
+fn raise_file_descriptor_limit() {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 {
+        eprintln!(
+            "SSH Wayland could not read the file descriptor limit: {}",
+            io::Error::last_os_error()
+        );
+        return;
+    }
+
+    // Both endpoints hold Wayland buffers and duplicate DMA-BUF descriptors
+    // during GPU import. A login shell can start with a soft limit of 1024.
+    let target = limit.rlim_max.min(SSH_WAYLAND_OPEN_FILES);
+    if target > limit.rlim_cur {
+        limit.rlim_cur = target;
+        if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) } != 0 {
+            eprintln!(
+                "SSH Wayland could not raise the file descriptor limit: {}",
+                io::Error::last_os_error()
+            );
+        }
+    }
+}
 
 #[derive(Default)]
 struct LaunchOptions {
@@ -227,6 +255,7 @@ async fn launch(
     } = options;
     let console = ready.is_some();
     let display = resolve_display(local_display)?;
+    raise_file_descriptor_limit();
     let overlay_display = overlay_display.unwrap_or_else(|| display.clone());
     let overlay = Arc::new(Overlay::new(debug_overlay));
     let prepare_decoder = async {
@@ -453,6 +482,7 @@ pub(crate) async fn worker(mut args: impl Iterator<Item = OsString>) -> Result<(
     if separator.as_deref() != Some(std::ffi::OsStr::new("--")) {
         return Err("missing SSH Wayland command separator".into());
     }
+    raise_file_descriptor_limit();
     let video = default_video(max_fps)?;
     let settings = video.read().map_err(error)?.clone();
     let gpu = tokio::task::spawn_blocking(move || {

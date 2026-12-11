@@ -30,6 +30,7 @@ PROTOCOL_XML_PATHS = [
     pathlib.Path(
         "wayland-protocols/stable/presentation-time/presentation-time.xml"
     ),
+    pathlib.Path("wayland-protocols/staging/commit-timing/commit-timing-v1.xml"),
     pathlib.Path(
         "wayland-protocols/staging/color-management/color-management-v1.xml"
     ),
@@ -38,6 +39,7 @@ PROTOCOL_XML_PATHS = [
         "wayland-protocols/staging/fractional-scale/fractional-scale-v1.xml"
     ),
     pathlib.Path("wayland-protocols/stable/viewporter/viewporter.xml"),
+    pathlib.Path("wayland-protocols/staging/single-pixel-buffer/single-pixel-buffer-v1.xml"),
     pathlib.Path("wayland-protocols/unstable/relative-pointer/relative-pointer-unstable-v1.xml"),
     pathlib.Path("wayland-protocols/unstable/pointer-constraints/pointer-constraints-unstable-v1.xml"),
 ]
@@ -51,10 +53,12 @@ GLOBAL_INTERFACES = {
     "wp_linux_drm_syncobj_manager_v1",
     "wp_tearing_control_manager_v1",
     "wp_presentation",
+    "wp_commit_timing_manager_v1",
     "wp_color_manager_v1",
     "wp_fifo_manager_v1",
     "wp_fractional_scale_manager_v1",
     "wp_viewporter",
+    "wp_single_pixel_buffer_manager_v1",
     "zwp_relative_pointer_manager_v1",
     "zwp_pointer_constraints_v1",
 }

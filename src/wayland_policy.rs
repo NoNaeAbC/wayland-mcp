@@ -21,6 +21,7 @@ pub(crate) fn global(interface: &str) -> GlobalPolicy {
         "wl_shm" => (Forward, 2),
         "xdg_wm_base" => (Forward, 7),
         "wp_viewporter" => (Forward, 1),
+        "wp_single_pixel_buffer_manager_v1" => (Forward, 1),
         "wp_fractional_scale_manager_v1" => (Forward, 1),
         "wl_data_device_manager" => (Mediate, 3),
         "wl_seat" => (Mediate, 10),
@@ -31,6 +32,7 @@ pub(crate) fn global(interface: &str) -> GlobalPolicy {
         "wp_linux_drm_syncobj_manager_v1" => (Mediate, 1),
         "wp_color_manager_v1" => (Mediate, 3),
         "wp_presentation" => (Mediate, 3),
+        "wp_commit_timing_manager_v1" => (Mediate, 1),
         "wp_tearing_control_manager_v1" => (Forward, 1),
         "wp_fifo_manager_v1" => (Forward, 1),
         // Remains closed until the local data-device service is installed.

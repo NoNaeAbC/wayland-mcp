@@ -531,6 +531,36 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn new_sibling_can_be_restacked_before_the_parent_commit() -> Result<(), String> {
+        let mut tracker = WaylandFrameTracker::new("fixture".into());
+        tracker.note_xdg_surface_created(20, 1);
+        let window = tracker.note_xdg_toplevel_created(20, 21)?;
+        solid(&mut tracker, 1, (1, 1), [255, 0, 0, 255]);
+        tracker.note_subsurface_created(30, 2, 1);
+        solid(&mut tracker, 2, (1, 1), [0, 0, 255, 255]);
+        tracker.commit_surface(2);
+        tracker.commit_surface(1);
+
+        tracker.note_subsurface_stacking(30, 1, false)?;
+        tracker.note_subsurface_created(31, 3, 1);
+        solid(&mut tracker, 3, (1, 1), [0, 255, 0, 255]);
+        tracker.commit_surface(3);
+        tracker.note_subsurface_stacking(30, 3, false)?;
+        assert_eq!(tracker.capture_scene(&window)?.rgba, [0, 0, 255, 255]);
+
+        tracker.commit_surface(1);
+        assert_eq!(tracker.capture_scene(&window)?.rgba, [0, 255, 0, 255]);
+        assert_eq!(
+            tracker
+                .scene_pointer_target(&window, 0, 0)?
+                .unwrap()
+                .surface_id,
+            3,
+        );
+        Ok(())
+    }
+
+    #[test]
     fn shm_snapshot_survives_storage_overwrite_and_buffer_id_reuse() -> Result<(), String> {
         let file = tempfile::tempfile().map_err(|e| e.to_string())?;
         file.write_at(&[0, 0, 255, 255], 0)

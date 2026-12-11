@@ -15,6 +15,15 @@ Physical desktop focus selects the desktop clipboard when there has been
 no previous input. Once input has arrived, later focus changes preserve the
 selection associated with the last input.
 
+Apps launched through the SSH Wayland socket use the same clipboard selection
+as a local app on the same proxy seat. Copy and paste can cross the SSH
+connection in either direction. The input origin controls which selection is
+available. [Wayland over SSH](ssh.md#wayland-over-ssh)
+
+When input switches between you and the MCP in the same app, the proxy can
+save the app's current selection. Each clipboard keeps its contents if the
+app releases its previous selection when you copy again.
+
 ## JavaScript clipboard access
 
 ```js

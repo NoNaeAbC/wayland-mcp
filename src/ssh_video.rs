@@ -1129,8 +1129,8 @@ pub(crate) fn bridge_gpu(requested: &str, settings: &VideoSettings) -> Result<St
     if !requested.is_empty() {
         return choose_bridge_gpu([requested], check);
     }
-    // DMA-BUF feedback selects the client's graphics device. A different
-    // render node can run the encoder after importing or copying the buffer.
+    // DMA-BUF feedback advertises importable layouts to the client. A
+    // different GPU can encode the frame without changing that advertisement.
     let mut nodes = bridge_render_nodes()
         .iter()
         .rev()
@@ -2551,7 +2551,7 @@ mod tests {
     }
 
     #[test]
-    fn bridge_bootstrap_can_keep_the_graphics_device_without_an_encoder() {
+    fn bridge_bootstrap_keeps_the_preferred_graphics_device_with_a_separate_encoder() {
         let settings = VideoSettings {
             request: serde_json::from_value(json!({"windowId": ""})).unwrap(),
             source_color: None,
@@ -2567,6 +2567,7 @@ mod tests {
             choose_bridge_gpu([ENCODE, CAPTURE], choose).unwrap(),
             ENCODE
         );
+        assert_eq!(choose_bridge_gpu([ENCODE], choose).unwrap(), ENCODE);
         let (selection, _) =
             bridge_profile(&settings, ENCODE, &decoders, |_, _| &encoders).unwrap();
         assert_eq!(selection.capture_gpu.as_deref(), Some(ENCODE));
@@ -2688,6 +2689,7 @@ mod tests {
     fn interleaved_gpu_streams_keep_distinct_color_and_alpha_references() -> Result<(), String> {
         use std::fs::File;
         use std::os::fd::{AsFd, FromRawFd};
+        use std::os::unix::fs::FileExt;
 
         fn sealed_pool(size: u64) -> File {
             let fd = unsafe {
@@ -2712,6 +2714,16 @@ mod tests {
         let offset = 17;
         let source = sealed_pool(offset + u64::from(height * stride));
         let output = sealed_pool(u64::from(width * 4 * height) + 32);
+        let mut pixels = vec![0; (height * stride) as usize];
+        for y in 0..height {
+            for x in 0..width {
+                let opaque = (x < width / 2) != (y < height / 2);
+                pixels[(y * stride + x * 4 + 3) as usize] = if opaque { 255 } else { 0 };
+            }
+        }
+        source
+            .write_all_at(&pixels, offset)
+            .map_err(|error| error.to_string())?;
         let rate = StreamRateControl::ConstantQuality {
             frame_rate: 120,
             quality: 24,
@@ -2793,6 +2805,24 @@ mod tests {
                         .map_err(|error| {
                             format!("{depth}/{chroma} surface {surface} POC {poc}: {error}")
                         })?;
+                    for (x, y, opaque) in [
+                        (31, 31, false),
+                        (158, 31, true),
+                        (31, 98, true),
+                        (158, 98, false),
+                    ] {
+                        let mut alpha = [0];
+                        let offset = 32 + u64::from((y * width + x) * 4 + 3);
+                        output
+                            .read_exact_at(&mut alpha, offset)
+                            .map_err(|error| error.to_string())?;
+                        let expected = if opaque || format == xr24 { 255i16 } else { 0 };
+                        assert!(
+                            (i16::from(alpha[0]) - expected).abs() <= 16,
+                            "{depth}/{chroma} surface {surface} POC {poc} at ({x}, {y}): alpha {} instead of {expected}",
+                            alpha[0]
+                        );
+                    }
                 }
             }
         }

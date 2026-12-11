@@ -23,6 +23,8 @@ use std::time::{Duration, Instant};
 #[path = "wayland_bridge_display.rs"]
 mod display;
 pub(crate) use display::{DisplayBuffer, display_buffer_affinity};
+#[path = "wayland_bridge_clipboard.rs"]
+mod clipboard;
 #[path = "wayland_bridge_buffers.rs"]
 mod host;
 #[path = "wayland_bridge_overlay.rs"]
@@ -46,7 +48,7 @@ const XB30: u32 = u32::from_le_bytes(*b"XB30");
 const AB30: u32 = u32::from_le_bytes(*b"AB30");
 const TF_GAMMA22: u32 = 2;
 const TF_SRGB: u32 = 9;
-const WIRE_VERSION: &[u8; 15] = b"WMC-WAYLAND-11\0";
+const WIRE_VERSION: &[u8; 15] = b"WMC-WAYLAND-12\0";
 
 fn clock_identity() -> [u8; 44] {
     let mut identity = [0; 44];
@@ -80,6 +82,7 @@ enum Payload {
     None,
     Keymap(Vec<u8>),
     Picture(BridgePicture),
+    ClipboardFd(u32),
 }
 
 struct Packet {
@@ -92,6 +95,7 @@ enum TunnelMessage {
     ClockProbe(u64),
     ClockReply([u64; 3]),
     PictureReceived(u32, PictureTransfer),
+    ClipboardData(u32, Vec<u8>),
 }
 
 #[derive(Clone, Copy)]
@@ -162,6 +166,13 @@ impl TunnelMessage {
             |offset| u32::from_le_bytes(header[offset..offset + 4].try_into().unwrap()) as usize;
         let (wire_len, meta_len, data_len, alpha_len) =
             (length(0), length(4), length(8), length(12));
+        if wire_len == 0 && meta_len == 4 && alpha_len == 0 && data_len <= clipboard::MAX_BYTES {
+            let mut id = [0; 4];
+            stream.read_exact(&mut id).map_err(io_error)?;
+            let mut data = vec![0; data_len];
+            stream.read_exact(&mut data).map_err(io_error)?;
+            return Ok(Self::ClipboardData(u32::from_le_bytes(id), data));
+        }
         // A zero Wayland length identifies control messages. They share
         // the tunnel framing but never reach either Wayland connection.
         if wire_len == 0 && data_len == 0 && alpha_len == 0 {
@@ -208,7 +219,10 @@ impl TunnelMessage {
         let mut meta = vec![0; meta_len];
         stream.read_exact(&mut meta).map_err(io_error)?;
         let mut data = vec![0; data_len];
-        let (payload, transfer) = if !meta.is_empty() {
+        let (payload, transfer) = if meta_len == 4 && data_len == 0 && alpha_len == 0 {
+            let id = u32::from_le_bytes(meta.as_slice().try_into().unwrap());
+            (Payload::ClipboardFd(id), None)
+        } else if !meta.is_empty() {
             let mut alpha = vec![0; alpha_len];
             let started = Instant::now();
             stream.read_exact(&mut data).map_err(io_error)?;
@@ -240,6 +254,10 @@ impl Packet {
         let data = match self.payload {
             Payload::None => Vec::new(),
             Payload::Keymap(data) => data,
+            Payload::ClipboardFd(id) => {
+                meta = id.to_le_bytes().to_vec();
+                Vec::new()
+            }
             Payload::Picture(picture) => {
                 meta = serde_json::to_vec(&picture.frame).map_err(io_error)?;
                 alpha = picture.alpha;
@@ -266,6 +284,15 @@ fn write_control(mut stream: &UnixStream, words: &[u64]) -> Result<(), String> {
         *field = word.to_le_bytes();
     }
     stream.write_all(&packet[..16 + len]).map_err(io_error)
+}
+
+fn write_clipboard_data(mut tunnel: &UnixStream, id: u32, bytes: &[u8]) -> Result<(), String> {
+    let mut header = [0; 20];
+    header[4..8].copy_from_slice(&4u32.to_le_bytes());
+    header[8..12].copy_from_slice(&(bytes.len() as u32).to_le_bytes());
+    header[16..20].copy_from_slice(&id.to_le_bytes());
+    tunnel.write_all(&header).map_err(io_error)?;
+    tunnel.write_all(bytes).map_err(io_error)
 }
 
 pub(crate) struct Endpoint {
@@ -364,7 +391,7 @@ fn relay_wayland(
     }
     let state = &relay.state;
     let native_write = &relay.writer;
-    let tunnel_write = Mutex::new(());
+    let clipboard = clipboard::Transfers::new(tunnel)?;
     std::thread::scope(|scope| {
         let requests = scope.spawn(|| {
             let mut source = SourceRequests::default();
@@ -374,7 +401,7 @@ fn relay_wayland(
                 endpoint,
                 state,
                 native_write,
-                &tunnel_write,
+                &clipboard,
                 &mut source,
             );
             let _ = native.shutdown(Shutdown::Both);
@@ -384,10 +411,11 @@ fn relay_wayland(
             }
             result
         });
-        let result = events(native, tunnel, endpoint, state, native_write, &tunnel_write);
+        let result = events(native, tunnel, endpoint, state, native_write, &clipboard);
         if let Ok(mut state) = state.lock() {
             state.closed = true;
             state.host.slot_released.notify_all();
+            state.presentation.changed.notify_all();
         }
         let _ = native.shutdown(Shutdown::Both);
         let _ = tunnel.shutdown(Shutdown::Both);
@@ -447,6 +475,7 @@ impl SourceRequests {
         native: &UnixStream,
         surface: u32,
         latch: u32,
+        objects: &HashMap<u32, String>,
     ) -> Result<bool, String> {
         // Read one bounded batch. Its newest picture must reach the encoder
         // even when the application continues to fill the socket.
@@ -463,6 +492,20 @@ impl SourceRequests {
         let mut picture = false;
         for bytes in &self.queued {
             let header = decode_wayland_header(bytes)?;
+            // A later timed update can be held by the compositor, so it
+            // cannot replace an earlier picture at its original time.
+            // The v1 set_timestamp request is opcode 0 with three u32s.
+            // A newly created object can be a timer, but other request
+            // shapes on new IDs (such as wl_region.add) are safe to cross.
+            if header.opcode == 0
+                && header.size == 20
+                && matches!(
+                    objects.get(&header.object_id).map(String::as_str),
+                    None | Some("wp_commit_timer_v1")
+                )
+            {
+                return Ok(false);
+            }
             if header.object_id == latch && header.opcode == 0 {
                 return Ok(false);
             }
@@ -551,7 +594,7 @@ fn requests(
     endpoint: &Endpoint,
     state: &Mutex<State>,
     native_write: &Mutex<()>,
-    tunnel_write: &Mutex<()>,
+    clipboard: &clipboard::Transfers,
     source: &mut SourceRequests,
 ) -> Result<(), String> {
     let from_app = endpoint.end == End::Application;
@@ -572,8 +615,12 @@ fn requests(
                 TunnelMessage::Wayland(packet, transfer) => (packet, transfer),
                 TunnelMessage::ClockProbe(sent) => {
                     let received = presentation::monotonic()?;
-                    let _writer = tunnel_write.lock().map_err(io_error)?;
+                    let _writer = clipboard.write_lock()?;
                     write_control(tunnel, &[sent, received, presentation::monotonic()?])?;
+                    continue;
+                }
+                TunnelMessage::ClipboardData(id, data) => {
+                    clipboard.deliver(id, data)?;
                     continue;
                 }
                 _ => return Err("unexpected compositor tunnel control message".into()),
@@ -586,6 +633,48 @@ fn requests(
                 state.closing_apps,
             )
         };
+        if action.probe_clock {
+            let probe = state.lock().map_err(io_error)?.presentation.probe()?;
+            if let Some(sent) = probe {
+                let _writer = clipboard.write_lock()?;
+                write_control(tunnel, &[sent])?;
+            }
+        }
+        if action.translate_deadline {
+            let now = presentation::monotonic()?;
+            let guard = state.lock().map_err(io_error)?;
+            let changed = Arc::clone(&guard.presentation.changed);
+            let (guard, _) = changed
+                .wait_timeout_while(guard, Duration::from_secs(5), |state| {
+                    !state.closed && !state.presentation.deadline_ready(endpoint.end, now)
+                })
+                .map_err(io_error)?;
+            if guard.closed {
+                return Err("backend Wayland stream reached EOF".into());
+            }
+            guard
+                .presentation
+                .translate_deadline(endpoint.end, now, &mut packet.bytes)?;
+        }
+        if action.clipboard_receive {
+            if from_app {
+                let fd = action.fds.pop().ok_or("clipboard receive missing its FD")?;
+                let Some(id) = clipboard.destination(fd)? else {
+                    continue;
+                };
+                packet.payload = Payload::ClipboardFd(id);
+            } else {
+                let Payload::ClipboardFd(id) =
+                    std::mem::replace(&mut packet.payload, Payload::None)
+                else {
+                    return Err("SSH Wayland clipboard receive missing its transfer ID".into());
+                };
+                let Some(fd) = clipboard.producer(id)? else {
+                    continue;
+                };
+                action.fds.push(fd);
+            }
+        }
         let mut settings = if from_app && (action.frame_commit.is_some() || action.latch.is_some())
         {
             Some(endpoint.video.read().map_err(io_error)?.clone())
@@ -634,7 +723,13 @@ fn requests(
                 && stream.settings.as_ref() == Some(settings)
                 && stream.extent == Some(commit.attach.geometry())
                 && let Some(frame) = &action.frame_commit
-                && source.superseded(native, commit.surface, frame.latch)?
+                && !frame.timed
+                && source.superseded(
+                    native,
+                    commit.surface,
+                    frame.latch,
+                    &state.lock().map_err(io_error)?.objects,
+                )?
             {
                 if ssh_video::timing_enabled() {
                     eprintln!("SSH skipped video surface={}", commit.surface);
@@ -650,7 +745,7 @@ fn requests(
             guard
                 .feedback
                 .commit(frame.surface, frame.latch, skipped, action.latch.is_some());
-            frame.has_buffer &= !skipped;
+            frame.has_buffer &= !skipped && !frame.timed;
         }
         let paced = action.latch.zip(cap);
         if action.forward
@@ -762,7 +857,7 @@ fn requests(
                     return Err("missing H.265 picture for the attached Wayland buffer".into());
                 };
                 if let Some(PictureTransfer { bytes, nanos }) = transfer {
-                    let _writer = tunnel_write.lock().map_err(io_error)?;
+                    let _writer = clipboard.write_lock()?;
                     let header = u64::from(surface) | (u64::from(bytes) << 32);
                     write_control(tunnel, &[header, nanos])?;
                 }
@@ -800,12 +895,6 @@ fn requests(
         }
         if from_app {
             if action.forward {
-                if action.probe_clock {
-                    let probe = state.lock().map_err(io_error)?.presentation.probe()?;
-                    if let Some(sent) = probe {
-                        write_control(tunnel, &[sent])?;
-                    }
-                }
                 if let Some((latch, max_fps)) = paced
                     && let Some(previous) = last_latch.get(&latch)
                 {
@@ -843,9 +932,10 @@ fn requests(
                 if let Some(latch) = action.latch {
                     last_latch.insert(latch, Instant::now());
                 }
-                if let Some(detach) = action.detach {
+                let _writer = clipboard.write_lock()?;
+                if let Some(bytes) = action.direct_attachment {
                     Packet {
-                        bytes: detach,
+                        bytes,
                         payload: Payload::None,
                     }
                     .write(tunnel)?;
@@ -1015,10 +1105,11 @@ fn events(
     endpoint: &Endpoint,
     state: &Mutex<State>,
     native_write: &Mutex<()>,
-    tunnel_write: &Mutex<()>,
+    clipboard: &clipboard::Transfers,
 ) -> Result<(), String> {
     let from_compositor = endpoint.end == End::Compositor;
     let mut pending_fds = VecDeque::new();
+    let mut pending_timing = Vec::<(u32, Vec<u8>)>::new();
     loop {
         let mut packet = if from_compositor {
             Packet {
@@ -1057,12 +1148,66 @@ fn events(
                     }
                     continue;
                 }
+                TunnelMessage::ClipboardData(id, data) => {
+                    clipboard.deliver(id, data)?;
+                    continue;
+                }
                 TunnelMessage::ClockProbe(_) => return Err("unexpected clock probe".into()),
             }
         };
+        let mut offer_events = Vec::new();
+        let mut clock_advertised = false;
         let (event, mut fds, forward, before) = {
             let mut state = state.lock().map_err(io_error)?;
-            state.event(&mut packet.bytes, &mut pending_fds)?
+            let (event, fds, mut forward, mut before) =
+                state.event(&mut packet.bytes, &mut pending_fds)?;
+            if from_compositor
+                && forward
+                && !state.shared_clock
+                && let Some(event) = &event
+            {
+                match &event.generated_event {
+                    GeneratedEvent::WlRegistryGlobal {
+                        name,
+                        interface: Some(interface),
+                        ..
+                    } if interface == "wp_commit_timing_manager_v1"
+                        && !state
+                            .globals
+                            .values()
+                            .any(|(name, _)| name == "wp_presentation") =>
+                    {
+                        // Learn the display clock even if the client doesn't
+                        // bind wp_presentation. Registry order is arbitrary.
+                        pending_timing.push((*name, packet.bytes.clone()));
+                        forward = false;
+                    }
+                    GeneratedEvent::WlRegistryGlobal {
+                        interface: Some(interface),
+                        ..
+                    } if interface == "wp_presentation" => {
+                        clock_advertised = true;
+                    }
+                    GeneratedEvent::WlRegistryGlobalRemove { name } => {
+                        let before = pending_timing.len();
+                        pending_timing.retain(|(pending, _)| pending != name);
+                        forward = pending_timing.len() == before;
+                    }
+                    _ => {}
+                }
+            }
+            if from_compositor
+                && forward
+                && let Some(event) = &event
+            {
+                forward = state.clipboard_offers.event(
+                    event,
+                    &packet.bytes,
+                    &mut before,
+                    &mut offer_events,
+                )?;
+            }
+            (event, fds, forward, before)
         };
         if !before.is_empty() {
             let _writer = native_write.lock().map_err(io_error)?;
@@ -1087,12 +1232,47 @@ fn events(
                     fds.push(decompress_keymap(&compressed, *size as usize)?);
                 }
             }
+            Some(GeneratedEvent::WlDataSourceSend { .. }) => {
+                if from_compositor {
+                    let fd = fds.pop().ok_or("clipboard send missing its FD")?;
+                    let Some(id) = clipboard.destination(fd)? else {
+                        continue;
+                    };
+                    packet.payload = Payload::ClipboardFd(id);
+                } else {
+                    let Payload::ClipboardFd(id) =
+                        std::mem::replace(&mut packet.payload, Payload::None)
+                    else {
+                        return Err("SSH Wayland clipboard send missing its transfer ID".into());
+                    };
+                    let Some(fd) = clipboard.producer(id)? else {
+                        continue;
+                    };
+                    fds.push(fd);
+                }
+            }
             _ if !fds.is_empty() => return Err("unsupported Wayland event descriptor".into()),
             _ => {}
         }
         if from_compositor {
-            let _writer = tunnel_write.lock().map_err(io_error)?;
+            let _writer = clipboard.write_lock()?;
+            for bytes in offer_events {
+                Packet {
+                    bytes,
+                    payload: Payload::None,
+                }
+                .write(tunnel)?;
+            }
             packet.write(tunnel)?;
+            if clock_advertised {
+                for (_, bytes) in pending_timing.drain(..) {
+                    Packet {
+                        bytes,
+                        payload: Payload::None,
+                    }
+                    .write(tunnel)?;
+                }
+            }
         } else {
             if !matches!(packet.payload, Payload::None) {
                 return Err("unexpected data in a Wayland event".into());
@@ -1141,7 +1321,7 @@ impl Attachment {
 
 enum PendingAttachment {
     Buffer(Attachment),
-    Detach(Vec<u8>),
+    Direct { buffer: Option<u32>, bytes: Vec<u8> },
 }
 
 #[derive(Default)]
@@ -1204,6 +1384,8 @@ struct State {
     globals: HashMap<u32, (String, u32)>,
     pools: HashMap<u32, Pool>,
     buffers: HashMap<u32, Arc<Buffer>>,
+    single_pixel_buffers: HashSet<u32>,
+    clipboard_offers: clipboard::Offers,
     pending: HashMap<u32, PendingAttachment>,
     committed_dma: HashMap<u32, u32>,
     unreleased_dma: HashSet<u32>,
@@ -1219,6 +1401,8 @@ struct State {
     traced_colors: HashMap<u32, Option<ColorDescription>>,
     sync: sync::SourceSync,
     shared_clock: bool,
+    commit_timers: HashMap<u32, u32>,
+    timed_surfaces: HashSet<u32>,
     closed: bool,
     closing_apps: bool,
     presentation: presentation::Clock,
@@ -1231,13 +1415,15 @@ struct State {
 
 struct Request {
     forward: bool,
+    clipboard_receive: bool,
     before: Vec<WaylandWireMessage>,
     fds: Vec<OwnedFd>,
     commit: Option<Commit>,
-    detach: Option<Vec<u8>>,
+    direct_attachment: Option<Vec<u8>>,
     retire_video_surface: Option<u32>,
     local_delete: Option<u32>,
     probe_clock: bool,
+    translate_deadline: bool,
     frame_commit: Option<FrameCommit>,
     latch: Option<u32>,
 }
@@ -1247,6 +1433,7 @@ struct FrameCommit {
     latch: u32,
     has_buffer: bool,
     updates_buffer: bool,
+    timed: bool,
 }
 
 impl State {
@@ -1260,6 +1447,8 @@ impl State {
             globals: HashMap::new(),
             pools: HashMap::new(),
             buffers: HashMap::new(),
+            single_pixel_buffers: HashSet::new(),
+            clipboard_offers: clipboard::Offers::default(),
             pending: HashMap::new(),
             committed_dma: HashMap::new(),
             unreleased_dma: HashSet::new(),
@@ -1275,6 +1464,8 @@ impl State {
             traced_colors: HashMap::new(),
             sync: sync::SourceSync::default(),
             shared_clock: false,
+            commit_timers: HashMap::new(),
+            timed_surfaces: HashSet::new(),
             closed: false,
             closing_apps: false,
             presentation: presentation::Clock::default(),
@@ -1328,13 +1519,15 @@ impl State {
         let from_app = self.end == End::Application;
         let mut action = Request {
             forward: true,
+            clipboard_receive: false,
             before: Vec::new(),
             fds: Vec::new(),
             commit: None,
-            detach: None,
+            direct_attachment: None,
             retire_video_surface: None,
             local_delete: None,
             probe_clock: false,
+            translate_deadline: false,
             frame_commit: None,
             latch: None,
         };
@@ -1345,6 +1538,7 @@ impl State {
         };
         let version = self.versions.get(&id).copied().unwrap_or(1);
         let mut promoted_shm = None;
+        let mut bind_presentation_clock = false;
 
         if from_app
             && (interface.starts_with("wp_color_")
@@ -1391,6 +1585,25 @@ impl State {
                 }
             }
             (
+                "wp_commit_timing_manager_v1",
+                "get_timer",
+                [Arg::NewId(timer), Arg::Object(Some(surface))],
+            ) if from_app => {
+                self.commit_timers.insert(*timer, *surface);
+            }
+            ("wp_commit_timer_v1", "set_timestamp", [_, _, Arg::Uint(nanos)]) => {
+                // Leave malformed values intact so the compositor reports
+                // the protocol error to the requesting client.
+                action.translate_deadline = !self.shared_clock && *nanos < 1_000_000_000;
+                action.probe_clock = from_app && action.translate_deadline;
+                if let Some(surface) = self.commit_timers.get(&id) {
+                    self.timed_surfaces.insert(*surface);
+                }
+            }
+            ("wp_commit_timer_v1", "destroy", []) => {
+                self.commit_timers.remove(&id);
+            }
+            (
                 "wl_registry",
                 "bind",
                 [
@@ -1409,25 +1622,23 @@ impl State {
                 }
                 self.objects.insert(*object, interface.clone());
                 self.versions.insert(*object, *version);
+                if interface == "wp_commit_timing_manager_v1" && !self.shared_clock {
+                    action.probe_clock = from_app;
+                    bind_presentation_clock = !from_app && !self.presentation.has_source();
+                }
                 if from_app && interface == "wp_color_manager_v1" && *version == 1 {
                     self.legacy_transfers
                         .insert(*object, LegacyTransfers::default());
                 }
-                if from_app
-                    && matches!(
-                        interface.as_str(),
-                        "wp_linux_drm_syncobj_manager_v1" | "wl_data_device_manager"
-                    )
-                {
+                if from_app && interface == "wp_linux_drm_syncobj_manager_v1" {
                     action.forward = false;
                 }
             }
-            ("wl_data_device_manager" | "wl_data_device" | "wl_data_source", _, _) if from_app => {
-                // GTK initializes its seat only when a data-device manager is
-                // present. Keep these objects local and omit remote selection
-                // offers. A drag without a remote target is cancelled.
+            ("wl_data_device", "start_drag", [Arg::Object(source), ..]) if from_app => {
+                // Clipboard selections travel with the upstream compositor.
+                // Drag-and-drop remains outside the bridge.
                 action.forward = false;
-                if let ("start_drag", [Arg::Object(Some(source)), ..]) = (name, args.as_slice()) {
+                if let Some(source) = source {
                     if self.objects.get(source).map(String::as_str) != Some("wl_data_source") {
                         return Err("invalid Wayland drag source".into());
                     }
@@ -1439,11 +1650,18 @@ impl State {
                         fds: Vec::new(),
                     });
                 }
-                if matches!(name, "destroy" | "release") {
-                    self.objects.remove(&id);
-                    self.versions.remove(&id);
-                    action.local_delete = Some(id);
+            }
+            ("wl_data_offer", "receive", [Arg::String(Some(_)), Arg::Fd]) => {
+                if !from_app && !self.clipboard_offers.published(id) {
+                    return Err("SSH Wayland clipboard offer has not been selected".into());
                 }
+                action.clipboard_receive = true;
+                action.fds.append(&mut fds);
+            }
+            ("wl_data_offer", "destroy", []) => {
+                self.clipboard_offers.destroy(id);
+                self.objects.remove(&id);
+                self.versions.remove(&id);
             }
             (
                 "wp_linux_drm_syncobj_manager_v1"
@@ -1604,12 +1822,20 @@ impl State {
             ("wl_shm_pool", "destroy", _) => {
                 self.pools.remove(&id);
             }
+            (
+                "wp_single_pixel_buffer_manager_v1",
+                "create_u32_rgba_buffer",
+                [Arg::NewId(buffer), ..],
+            ) => {
+                self.single_pixel_buffers.insert(*buffer);
+            }
             ("wl_buffer", "destroy", _) => {
                 self.buffers.remove(&id);
                 self.unreleased_dma.remove(&id);
                 self.committed_dma.retain(|_, buffer| *buffer != id);
-                self.pending.retain(|_, attach| {
-                    !matches!(attach, PendingAttachment::Buffer(attach) if attach.id == id)
+                self.pending.retain(|_, attach| match attach {
+                    PendingAttachment::Buffer(attach) => attach.id != id,
+                    PendingAttachment::Direct { buffer, .. } => *buffer != Some(id),
                 });
             }
             ("wl_surface", "destroy", _) => {
@@ -1617,6 +1843,8 @@ impl State {
                 self.frames.destroy(id);
                 self.frame_groups.destroy_surface(id);
                 self.feedback.destroy_surface(id);
+                self.commit_timers.retain(|_, surface| *surface != id);
+                self.timed_surfaces.remove(&id);
                 self.rates.remove(&id);
                 self.pending.remove(&id);
                 self.pending_release_callbacks.remove(&id);
@@ -1626,7 +1854,9 @@ impl State {
                 self.traced_colors.remove(&id);
             }
             ("wl_surface", "attach", [Arg::Object(buffer), Arg::Int(x), Arg::Int(y)]) => {
-                if let Some(buffer) = buffer {
+                if let Some(buffer) = buffer
+                    && !self.single_pixel_buffers.contains(buffer)
+                {
                     let storage = self
                         .buffers
                         .get(buffer)
@@ -1645,46 +1875,53 @@ impl State {
                     // repeated attachment can keep the displayed copy.
                     action.forward = false;
                 } else {
-                    self.pending
-                        .insert(id, PendingAttachment::Detach(bytes.to_vec()));
+                    // The compositor creates single-pixel buffers from the
+                    // RGBA request itself, so no video picture is needed.
+                    self.pending.insert(
+                        id,
+                        PendingAttachment::Direct {
+                            buffer: *buffer,
+                            bytes: bytes.to_vec(),
+                        },
+                    );
                     action.forward = !from_app;
                 }
             }
             ("wl_surface", "commit", _) => {
                 let has_release_callback = self.pending_release_callbacks.remove(&id);
-                let attach = match self.pending.remove(&id) {
-                    Some(PendingAttachment::Buffer(attach)) => Some(attach),
-                    Some(PendingAttachment::Detach(bytes)) => {
-                        // End the stream on both peers so a remap starts a new
-                        // prediction group with no retained reference frames.
+                let (attach, has_single_pixel_buffer) = match self.pending.remove(&id) {
+                    Some(PendingAttachment::Buffer(attach)) => (Some(attach), false),
+                    Some(PendingAttachment::Direct { buffer, bytes }) => {
+                        // Retire video references when the surface switches
+                        // to a single-pixel buffer or detaches its buffer.
                         action.retire_video_surface = Some(id);
                         if from_app {
-                            action.detach = Some(bytes);
+                            action.direct_attachment = Some(bytes);
+                            self.replace_dma(id, None);
                         }
-                        None
+                        (None, buffer.is_some())
                     }
-                    None => None,
+                    None => (None, false),
                 };
                 if from_app {
-                    let changes_contents = if attach.is_some() {
+                    let has_buffer = attach.is_some() || has_single_pixel_buffer;
+                    let changes_contents = if has_buffer {
                         self.attached_surfaces.insert(id);
                         true
                     } else {
-                        action.detach.is_some() && self.attached_surfaces.remove(&id)
+                        action.direct_attachment.is_some() && self.attached_surfaces.remove(&id)
                     };
                     action.frame_commit = Some(FrameCommit {
                         surface: id,
                         latch: self.frame_groups.latch_for(id),
-                        has_buffer: attach.is_some(),
+                        has_buffer,
                         updates_buffer: changes_contents,
+                        timed: self.timed_surfaces.remove(&id),
                     });
                 }
                 let sync = self
                     .sync
                     .commit(id, attach.as_ref().map(|a| a.buffer.as_ref()))?;
-                if action.detach.is_some() {
-                    self.replace_dma(id, None);
-                }
                 if let Some(attach) = attach {
                     let color = self.colors.get(id).cloned();
                     let changed_color = from_app && self.traced_colors.get(&id) != Some(&color);
@@ -1769,6 +2006,10 @@ impl State {
                     self.host.wire_id(id)
                 })?;
             }
+            if bind_presentation_clock {
+                self.host
+                    .bind_presentation_clock(&self.globals, &mut action.before)?;
+            }
             if action.forward {
                 rewrite_wire_object_ids(bytes, specs, false, |id, new| {
                     if new {
@@ -1825,10 +2066,23 @@ impl State {
     ) -> Result<EventAction, String> {
         let mut header = decode_wayland_header(bytes)?;
         if self.end == End::Compositor {
-            if !self
-                .host
-                .route_event(bytes, header.object_id, header.opcode, &self.objects)?
-            {
+            if self.host.is_presentation_clock(header.object_id) {
+                if header.opcode != 0 || header.size != 12 {
+                    return Err("invalid private presentation clock event".into());
+                }
+                self.presentation
+                    .set_source(libc::clockid_t::from_ne_bytes(
+                        bytes[8..12].try_into().unwrap(),
+                    ))?;
+                return Ok((None, Vec::new(), false, Vec::new()));
+            }
+            if !self.host.route_event(
+                bytes,
+                header.object_id,
+                header.opcode,
+                &self.objects,
+                &self.single_pixel_buffers,
+            )? {
                 return Ok((None, Vec::new(), false, Vec::new()));
             }
             header = decode_wayland_header(bytes)?;
@@ -1985,6 +2239,7 @@ impl State {
                 self.feedback.finish(*id);
                 self.objects.remove(id);
                 self.versions.remove(id);
+                self.single_pixel_buffers.remove(id);
                 self.legacy_transfers.remove(id);
                 self.srgb_alias_creators.remove(id);
                 self.srgb_alias_descriptions.remove(id);
@@ -2313,6 +2568,75 @@ mod tests {
     use std::time::Duration;
 
     #[test]
+    fn single_pixel_buffer_attachment_and_release_cross_the_bridge() -> Result<(), String> {
+        let mut application = State::new(End::Application, None);
+        let mut compositor = State::new(End::Compositor, None);
+        let mut fds = VecDeque::new();
+
+        let mut registry = wire(1, 1, &[10], Vec::new());
+        assert!(application.request(&mut registry.bytes, &mut fds)?.forward);
+        assert!(compositor.request(&mut registry.bytes, &mut fds)?.forward);
+        let registry_id = compositor.host.wire_id(10)?;
+        for (global, interface, id) in [
+            (3, "wl_compositor", 11),
+            (4, "wp_single_pixel_buffer_manager_v1", 12),
+        ] {
+            let mut event = encode_generated_event(
+                registry_id,
+                &GeneratedEvent::WlRegistryGlobal {
+                    name: global,
+                    interface: Some(interface.into()),
+                    version: 1,
+                },
+            )?;
+            assert!(compositor.event(&mut event, &mut fds)?.2);
+            assert!(application.event(&mut event, &mut fds)?.2);
+            let mut bind = host::bind(10, global, interface, 1, id);
+            assert!(application.request(&mut bind.bytes, &mut fds)?.forward);
+            assert!(compositor.request(&mut bind.bytes, &mut fds)?.forward);
+        }
+
+        let rgba = [0x3456_789a, 0x1234_5678, 0, 0xbcde_f012];
+        for mut request in [
+            wire(11, 0, &[13], Vec::new()),
+            wire(12, 1, &[14, rgba[0], rgba[1], rgba[2], rgba[3]], Vec::new()),
+        ] {
+            assert!(application.request(&mut request.bytes, &mut fds)?.forward);
+            assert!(compositor.request(&mut request.bytes, &mut fds)?.forward);
+        }
+        let mut attach = wire(13, 1, &[14, 0, 0], Vec::new());
+        let action = application.request(&mut attach.bytes, &mut fds)?;
+        assert!(action.commit.is_none());
+        assert!(!action.forward);
+
+        let mut commit = wire(13, 6, &[], Vec::new());
+        let action = application.request(&mut commit.bytes, &mut fds)?;
+        assert!(action.commit.is_none());
+        assert!(action.frame_commit.is_some_and(|frame| frame.has_buffer));
+        let mut attach = action
+            .direct_attachment
+            .ok_or("missing attachment at commit")?;
+        assert!(compositor.request(&mut attach, &mut fds)?.forward);
+        let buffer_id = compositor.host.wire_id(14)?;
+        let surface_id = compositor.host.wire_id(13)?;
+        assert_eq!(
+            attach,
+            wire(surface_id, 1, &[buffer_id, 0, 0], vec![]).bytes
+        );
+        let action = compositor.request(&mut commit.bytes, &mut fds)?;
+        assert!(action.forward && action.commit.is_none());
+
+        let mut release = encode_generated_event(buffer_id, &GeneratedEvent::WlBufferRelease)?;
+        assert!(compositor.event(&mut release, &mut fds)?.2);
+        assert!(application.event(&mut release, &mut fds)?.2);
+        assert_eq!(
+            release,
+            encode_generated_event(14, &GeneratedEvent::WlBufferRelease)?
+        );
+        Ok(())
+    }
+
+    #[test]
     fn legacy_srgb_is_negotiated_and_kept_for_gpu_conversion() -> Result<(), String> {
         for (version, advertised, aliased) in [
             (1, &[TF_GAMMA22][..], true),
@@ -2395,14 +2719,11 @@ mod tests {
     }
 
     #[test]
-    fn gtk_seat_can_bind_a_local_data_device_and_forward_the_keyboard() -> Result<(), String> {
+    fn clipboard_devices_and_keyboard_bindings_forward_to_the_compositor() -> Result<(), String> {
         let mut state = State::new(End::Application, None);
         let mut fds = VecDeque::new();
         state.request(&mut wire(1, 1, &[2], Vec::new()).bytes, &mut fds)?;
-        for (name, interface, id, remote) in [
-            (4, "wl_seat", 3, true),
-            (5, "wl_data_device_manager", 4, false),
-        ] {
+        for (name, interface, id) in [(4, "wl_seat", 3), (5, "wl_data_device_manager", 4)] {
             let mut global = super::super::encode_generated_event(
                 2,
                 &GeneratedEvent::WlRegistryGlobal {
@@ -2413,20 +2734,87 @@ mod tests {
             )?;
             assert!(state.event(&mut global, &mut fds)?.2);
             let mut bind = host::bind(2, name, interface, 3, id);
-            assert_eq!(state.request(&mut bind.bytes, &mut fds)?.forward, remote);
+            assert!(state.request(&mut bind.bytes, &mut fds)?.forward);
         }
         let data_device = state.request(&mut wire(4, 1, &[5, 3], Vec::new()).bytes, &mut fds)?;
-        assert!(!data_device.forward && data_device.before.is_empty());
+        assert!(data_device.forward && data_device.before.is_empty());
         let keyboard = state.request(&mut wire(3, 1, &[6], Vec::new()).bytes, &mut fds)?;
         assert!(keyboard.forward);
         let release = state.request(&mut wire(5, 2, &[], Vec::new()).bytes, &mut fds)?;
-        assert_eq!(release.local_delete, Some(5));
-        assert!(!release.forward);
+        assert!(release.local_delete.is_none());
+        assert!(release.forward);
+        Ok(())
+    }
+
+    #[test]
+    fn clipboard_round_trip_preserves_wayland_fd_contents() -> Result<(), String> {
+        let (first, second) = UnixStream::pair().map_err(io_error)?;
+        for stream in [&first, &second] {
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .map_err(io_error)?;
+        }
+        let first_transfers = clipboard::Transfers::new(&first)?;
+        let second_transfers = clipboard::Transfers::new(&second)?;
+        let data = b"clipboard selection\0\xff";
+        for (consumer, consumer_tunnel, producer, producer_tunnel) in [
+            (&first_transfers, &first, &second_transfers, &second),
+            (&second_transfers, &second, &first_transfers, &first),
+        ] {
+            let (fd, destination) = crate::gui_backend_wayland::clipboard::clipboard_pipe()?;
+            let id = consumer
+                .destination(destination)?
+                .ok_or("clipboard reader unavailable")?;
+            Packet {
+                bytes: wire(2, 1, &[], Vec::new()).bytes,
+                payload: Payload::ClipboardFd(id),
+            }
+            .write(consumer_tunnel)?;
+            let TunnelMessage::Wayland(
+                Packet {
+                    payload: Payload::ClipboardFd(producer_id),
+                    ..
+                },
+                None,
+            ) = TunnelMessage::read(producer_tunnel)?
+            else {
+                return Err("clipboard FD missing from Wayland packet".into());
+            };
+            assert_eq!(producer_id, id);
+            File::from(
+                producer
+                    .producer(producer_id)?
+                    .ok_or("clipboard writer unavailable")?,
+            )
+            .write_all(data)
+            .map_err(io_error)?;
+            let TunnelMessage::ClipboardData(id, payload) = TunnelMessage::read(consumer_tunnel)?
+            else {
+                return Err("clipboard contents missing".into());
+            };
+            consumer.deliver(id, payload)?;
+            let mut received = Vec::new();
+            File::from(fd)
+                .read_to_end(&mut received)
+                .map_err(io_error)?;
+            assert_eq!(received, data);
+        }
         Ok(())
     }
 
     #[test]
     fn presentation_feedback_reaches_the_application_in_its_clock_domain() -> Result<(), String> {
+        exercise_over_relay(exercise_presentation)
+    }
+
+    #[test]
+    fn commit_deadlines_reach_the_compositor_in_its_clock_domain() -> Result<(), String> {
+        exercise_over_relay(exercise_commit_timing)
+    }
+
+    fn exercise_over_relay(
+        exercise: fn(&UnixStream, &UnixStream, bool) -> Result<(), String>,
+    ) -> Result<(), String> {
         for shared_clock in [true, false] {
             let (application, app_native) = UnixStream::pair().map_err(io_error)?;
             let (compositor, host_native) = UnixStream::pair().map_err(io_error)?;
@@ -2461,7 +2849,7 @@ mod tests {
             let host_worker = std::thread::spawn(move || {
                 relay_wayland(&host_native, &host_tunnel, &host, shared_clock, None)
             });
-            let result = exercise_presentation(&application, &compositor, shared_clock);
+            let result = exercise(&application, &compositor, shared_clock);
             drop(application);
             drop(compositor);
             let app_result = app_worker
@@ -2474,6 +2862,114 @@ mod tests {
             host_result?;
             result?;
         }
+        Ok(())
+    }
+
+    fn exercise_commit_timing(
+        application: &UnixStream,
+        compositor: &UnixStream,
+        shared_clock: bool,
+    ) -> Result<(), String> {
+        let send = |stream, message: WaylandWireMessage| write_native(stream, &message.bytes, &[]);
+        let receive =
+            |stream| Ok::<_, String>(read_wayland_wire_message_blocking(stream, 0)?.bytes);
+        let word = |bytes: &[u8], index| u32::from_ne_bytes(bytes.as_chunks::<4>().0[index]);
+        let timing = "wp_commit_timing_manager_v1";
+
+        send(application, wire(1, 1, &[10], Vec::new()))?;
+        let registry = word(&receive(compositor)?, 2);
+        // A compositor can enumerate its globals in either order. The
+        // application never binds wp_presentation on this connection.
+        for (name, interface) in [(12, timing), (13, "wp_presentation"), (14, "wl_compositor")] {
+            write_native(
+                compositor,
+                &encode_generated_event(
+                    registry,
+                    &GeneratedEvent::WlRegistryGlobal {
+                        name,
+                        interface: Some(interface.into()),
+                        version: 1,
+                    },
+                )?,
+                &[],
+            )?;
+        }
+        let mut names = Vec::new();
+        for _ in 0..3 {
+            let advertisement = receive(application)?;
+            assert_eq!(word(&advertisement, 0), 10);
+            names.push(word(&advertisement, 2));
+        }
+        names.sort_unstable();
+        assert_eq!(names, [12, 13, 14]);
+
+        send(application, host::bind(10, 14, "wl_compositor", 1, 11))?;
+        let compositor_id = word(&receive(compositor)?, 9);
+        send(application, wire(11, 0, &[12], Vec::new()))?;
+        let surface_id = word(&receive(compositor)?, 2);
+        send(application, host::bind(10, 12, timing, 1, 13))?;
+        if !shared_clock {
+            let private_bind = receive(compositor)?;
+            assert_eq!(word(&private_bind, 2), 13);
+            let clock_object = word(&private_bind, private_bind.len() / 4 - 1);
+            write_native(
+                compositor,
+                &encode_generated_event(
+                    clock_object,
+                    &GeneratedEvent::WpPresentationClockId {
+                        clk_id: libc::CLOCK_REALTIME as u32,
+                    },
+                )?,
+                &[],
+            )?;
+        }
+        let bind = receive(compositor)?;
+        assert_eq!(word(&bind, 0), registry);
+        assert_eq!(word(&bind, 2), 12);
+        let manager_id = word(&bind, bind.len() / 4 - 1);
+        send(application, wire(13, 1, &[14, 12], Vec::new()))?;
+        let get_timer = receive(compositor)?;
+        assert_eq!(word(&get_timer, 0), manager_id);
+        let timer_id = word(&get_timer, 2);
+        assert_eq!(word(&get_timer, 3), surface_id);
+        assert_ne!(surface_id, compositor_id);
+
+        let deadline = presentation::monotonic()? + 2_000_000_000;
+        let seconds = deadline / 1_000_000_000;
+        let nanos = (deadline % 1_000_000_000) as u32;
+        send(
+            application,
+            wire(
+                14,
+                0,
+                &[(seconds >> 32) as u32, seconds as u32, nanos],
+                Vec::new(),
+            ),
+        )?;
+        send(application, wire(14, 1, &[], Vec::new()))?;
+        send(application, wire(12, 6, &[], Vec::new()))?;
+        let timestamp = receive(compositor)?;
+        assert_eq!(word(&timestamp, 0), timer_id);
+        let seconds = u64::from(word(&timestamp, 2)) << 32 | u64::from(word(&timestamp, 3));
+        let translated = seconds * 1_000_000_000 + u64::from(word(&timestamp, 4));
+        if shared_clock {
+            assert_eq!(translated, deadline);
+        } else {
+            let realtime = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_err(io_error)?
+                .as_nanos() as u64;
+            let expected = realtime + (deadline - presentation::monotonic()?);
+            assert!(translated.abs_diff(expected) < 250_000_000);
+        }
+        assert_eq!(
+            receive(compositor)?,
+            wire(timer_id, 1, &[], Vec::new()).bytes
+        );
+        assert_eq!(
+            receive(compositor)?,
+            wire(surface_id, 6, &[], Vec::new()).bytes
+        );
         Ok(())
     }
 
@@ -2629,32 +3125,33 @@ mod tests {
     fn looks_ahead_to_a_complete_newer_frame_and_keeps_its_requests() -> Result<(), String> {
         let (native, client) = UnixStream::pair().map_err(io_error)?;
         let mut source = SourceRequests::default();
+        let objects = HashMap::from([(2, "wl_surface".into()), (4, "wl_surface".into())]);
         let attach = wire(2, 1, &[3, 0, 0], Vec::new());
         let commit = wire(2, 6, &[], Vec::new());
         write_native(&client, &attach.bytes[..4], &[])?;
-        assert!(!source.superseded(&native, 2, 2)?);
+        assert!(!source.superseded(&native, 2, 2, &objects)?);
         assert!(source.queued.is_empty());
         write_native(&client, &attach.bytes[4..12], &[])?;
-        assert!(!source.superseded(&native, 2, 2)?);
+        assert!(!source.superseded(&native, 2, 2, &objects)?);
         assert!(source.queued.is_empty());
         write_native(&client, &attach.bytes[12..], &[])?;
-        assert!(!source.superseded(&native, 2, 2)?);
+        assert!(!source.superseded(&native, 2, 2, &objects)?);
         assert!(source.references_buffer(3));
         assert_eq!(source.read(&native)?, attach.bytes);
         write_native(&client, &attach.bytes, &[])?;
         write_native(&client, &commit.bytes, &[])?;
-        assert!(source.superseded(&native, 2, 2)?);
-        assert!(!source.superseded(&native, 2, 4)?);
-        assert!(!source.superseded(&native, 4, 4)?);
+        assert!(source.superseded(&native, 2, 2, &objects)?);
+        assert!(!source.superseded(&native, 2, 4, &objects)?);
+        assert!(!source.superseded(&native, 4, 4, &objects)?);
         assert_eq!(source.read(&native)?, attach.bytes);
         assert_eq!(source.read(&native)?, commit.bytes);
-        assert!(!source.superseded(&native, 2, 2)?);
+        assert!(!source.superseded(&native, 2, 2, &objects)?);
         let detach = wire(2, 1, &[0, 0, 0], Vec::new());
         write_native(&client, &detach.bytes, &[])?;
         write_native(&client, &commit.bytes, &[])?;
         write_native(&client, &attach.bytes, &[])?;
         write_native(&client, &commit.bytes, &[])?;
-        assert!(!source.superseded(&native, 2, 2)?);
+        assert!(!source.superseded(&native, 2, 2, &objects)?);
         source.read(&native)?;
         source.read(&native)?;
         source.read(&native)?;
@@ -2663,7 +3160,61 @@ mod tests {
         write_native(&client, &attach.bytes, &[])?;
         write_native(&client, &commit.bytes, &[])?;
         write_native(&client, &parent.bytes, &[])?;
-        assert!(source.superseded(&native, 2, 4)?);
+        assert!(source.superseded(&native, 2, 4, &objects)?);
+        for _ in 0..3 {
+            source.read(&native)?;
+        }
+
+        // Gamescope creates a region for each frame. Its requests are
+        // already queued when the bridge first sees the region's ID.
+        let region = wire(5, 1, &[6], Vec::new());
+        let add_rectangle = wire(6, 1, &[0, 0, 2880, 1800], Vec::new());
+        let opaque_region = wire(2, 4, &[6], Vec::new());
+        let destroy_region = wire(6, 0, &[], Vec::new());
+        let mut objects = objects;
+        objects.insert(5, "wl_compositor".into());
+        for request in [
+            &region,
+            &add_rectangle,
+            &opaque_region,
+            &destroy_region,
+            &attach,
+            &commit,
+            &parent,
+        ] {
+            write_native(&client, &request.bytes, &[])?;
+        }
+        assert!(source.superseded(&native, 2, 4, &objects)?);
+        Ok(())
+    }
+
+    #[test]
+    fn keeps_an_untimed_frame_before_a_queued_deadline() -> Result<(), String> {
+        let (native, client) = UnixStream::pair().map_err(io_error)?;
+        let mut source = SourceRequests::default();
+        let objects = HashMap::from([
+            (2, "wl_surface".into()),
+            (4, "wp_commit_timer_v1".into()),
+            (5, "wp_commit_timing_manager_v1".into()),
+        ]);
+        let timestamp = wire(4, 0, &[0, 60, 0], Vec::new());
+        let attach = wire(2, 1, &[3, 0, 0], Vec::new());
+        let commit = wire(2, 6, &[], Vec::new());
+        for request in [&timestamp, &attach, &commit] {
+            write_native(&client, &request.bytes, &[])?;
+        }
+        assert!(!source.superseded(&native, 2, 2, &objects)?);
+        for request in [timestamp, attach, commit] {
+            assert_eq!(source.read(&native)?, request.bytes);
+        }
+        let create_timer = wire(5, 1, &[6, 2], Vec::new());
+        let timestamp = wire(6, 0, &[0, 60, 0], Vec::new());
+        let attach = wire(2, 1, &[3, 0, 0], Vec::new());
+        let commit = wire(2, 6, &[], Vec::new());
+        for request in [&create_timer, &timestamp, &attach, &commit] {
+            write_native(&client, &request.bytes, &[])?;
+        }
+        assert!(!source.superseded(&native, 2, 2, &objects)?);
         Ok(())
     }
 
@@ -2694,7 +3245,7 @@ mod tests {
             )?;
             assert!(!attach.forward);
             let request = app.request(&mut wire(surface, 6, &[], Vec::new()).bytes, &mut fds)?;
-            assert_eq!(request.detach.is_some(), buffer == 0);
+            assert_eq!(request.direct_attachment.is_some(), buffer == 0);
             Ok(request
                 .commit
                 .is_some_and(|commit| commit.unchanged_held_buffer))

@@ -503,7 +503,7 @@ namespace {
 		}
 
 		[[nodiscard]] visual::Result<VkPipeline> pipeline(const Video_Options &config) {
-			if ((config.mode & SDR_TRANSFER_TABLE) == 0 || config.depth != 8 || config.chroma != 420) {
+			if ((config.mode & SDR_TRANSFER_TABLE) == 0 || config.chroma != 420) {
 				return context->_video_pipeline;
 			}
 			const std::array parameters{config.mode, config.format, config.depth, config.chroma};
@@ -577,8 +577,9 @@ namespace {
 			vkCmdBindDescriptorSets(submission._cmd, VK_PIPELINE_BIND_POINT_COMPUTE, context->_pipeline_layout,
 									0, 1, &set, 0, nullptr);
 			const bool decoding = (config.mode & DECODE) != 0;
+			const bool packed_rows = config.chroma == 420 && (config.depth == 8 || (config.mode & COLLECT_ALPHA) != 0);
 			const auto width = decoding ? config.width : config.coded_width /
-				(config.chroma == 444 ? 1 : config.depth == 8 && config.chroma == 420 ? 4 : 2);
+				(config.chroma == 444 ? 1 : packed_rows ? 4 : 2);
 			const auto height = decoding ? config.height : config.coded_height / (config.chroma == 420 ? 2 : 1);
 			vkCmdDispatch(submission._cmd, (width + 15) / 16, (height + 15) / 16, 1);
 			if (source._planar_output) {
@@ -1467,7 +1468,7 @@ extern "C" int ssh_video_convert_buffer(const Video_Options *options, const Vide
 				return 0;
 			}
 			auto mask = config;
-			const bool collect_alpha = config.depth == 8 && config.chroma == 420;
+			const bool collect_alpha = config.chroma == 420;
 			const auto luma_size = VkDeviceSize{config.coded_width} * config.coded_height;
 			const auto history_size = collect_alpha ? luma_size * 3 / 2 : luma_size;
 			if (stream.alpha_device != gpu.device) {

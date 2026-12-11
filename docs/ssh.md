@@ -79,6 +79,27 @@ Here `MCP_SOCKET` is the returned absolute path. Launch apps from the SSH shell.
 To enable codec changes, give the local MCP server the `--local-control` path
 as `WAYLAND_MCP_SSH_VIDEO_SOCKET`.
 
+### Gamescope startup on the SSH host
+
+With the Wayland backend, Gamescope can stall after loading its scripts,
+before Vulkan initialization. Its `libdecor` plugin reads the cursor theme
+synchronously from the SSH host's desktop portal. After a reboot, the remote
+machine may still be at the login screen. Without a graphical login for the
+SSH user, the portal backend may log `cannot open display` and the read can
+time out.
+
+Run this on the SSH host to check the same portal request:
+
+```sh
+busctl --user --timeout=5s call org.freedesktop.portal.Desktop \
+  /org/freedesktop/portal/desktop org.freedesktop.portal.Settings \
+  Read ss org.gnome.desktop.interface cursor-theme
+```
+
+If it times out and the remote machine is at its login screen, log into the
+remote graphical desktop as the SSH user. Once the portal responds, retry
+the original Gamescope command.
+
 ### Buffers and video options
 
 Wayland requests and events travel in order over SSH. Each end creates the
@@ -195,8 +216,18 @@ on the application host, and keyboard and pointer events. The bridge forwards
 separate time namespaces, it translates presentation timestamps to the
 application's `CLOCK_MONOTONIC` using round-trip clock samples. Network delay
 asymmetry affects the accuracy of translated timestamps.
-The bridge exposes the application-side data-device objects GTK needs to
-initialize keyboard input. Clipboard and drag data stay on their own host.
+
+The bridge exposes `wp_commit_timing_manager_v1` when the display compositor
+supports it. Across separate clocks it also requires `wp_presentation`, so it
+can translate each requested timestamp into the display compositor's clock.
+Encoding and transport can make a commit arrive after its requested time.
+
+Clipboard selections travel in both directions for apps launched through the
+SSH Wayland socket. Clipboard data uses Wayland MIME transfers, with a 64 MiB
+limit per transfer. When a Wayland MCP proxy handles input,
+physical input uses the desktop clipboard and MCP input uses its private
+clipboard. Drag-and-drop stays on its originating host.
+[Clipboard routing](clipboard-attribution.md)
 
 Set `WAYLAND_MCP_TRACE_TIMING=1` on the SSH Wayland launcher to log buffer
 acquisition, GPU conversion, codec work, and publication times on both hosts.

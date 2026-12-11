@@ -4,24 +4,31 @@ use super::*;
 use std::collections::BTreeMap;
 use std::sync::atomic::AtomicUsize;
 use tokio::io::{AsyncReadExt, unix::AsyncFd};
+use tokio::sync::watch;
 
 #[path = "wayland_drag.rs"]
 mod drag;
 use drag::{Drag, Offer};
 
 const CONSOLE_CLIPBOARD_BYTES: usize = 1024 * 1024;
-const TRANSFER_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_CLIPBOARD_BYTES: usize = 64 * 1024 * 1024;
+pub(super) const TRANSFER_TIMEOUT: Duration = Duration::from_secs(10);
 
 type Object = (WaylandClientId, u32);
+type SnapshotPart = watch::Receiver<Option<Arc<[u8]>>>;
+#[derive(Clone, Default)]
+struct Snapshot(BTreeMap<String, SnapshotPart>);
+
 enum Selection {
     App(Object),
     Console(BTreeMap<String, Arc<[u8]>>),
+    Saved(Snapshot),
 }
 impl Selection {
     fn app(&self) -> Option<Object> {
         match self {
             Self::App(owner) => Some(*owner),
-            Self::Console(_) => None,
+            Self::Console(_) | Self::Saved(_) => None,
         }
     }
 }
@@ -29,6 +36,7 @@ struct Source {
     mimes: Vec<String>,
     published: bool,
     actions: Option<u32>,
+    snapshot: Option<Snapshot>,
 }
 #[derive(Clone)]
 struct Device {
@@ -43,6 +51,8 @@ pub(super) struct Clipboard {
     offers: HashMap<Object, u32>,
     host_mimes: HashMap<Object, Vec<String>>,
     private: HashMap<u32, Selection>,
+    human: HashMap<u32, Object>,
+    retired_human: HashMap<Object, Snapshot>,
     origins: HashMap<Object, Origin>,
     transfers: Arc<AtomicUsize>,
     drags: HashMap<u32, Drag>,
@@ -72,7 +82,18 @@ impl Clipboard {
         seat: u32,
         origin: Origin,
     ) -> Result<(), String> {
-        let changed = self.origin(client, seat) != origin;
+        let previous = self.origin(client, seat);
+        let changed = previous != origin;
+        if changed {
+            let owner = if previous == Origin::Human {
+                self.human.get(&seat).copied()
+            } else {
+                self.private.get(&seat).and_then(Selection::app)
+            };
+            if let Some(owner) = owner.filter(|owner| owner.0 == client) {
+                self.save_source(sessions, owner)?;
+            }
+        }
         self.origins.insert((client, seat), origin);
         let devices = self
             .devices
@@ -85,6 +106,56 @@ impl Clipboard {
         for device in devices {
             self.devices.get_mut(&device).unwrap().ready = true;
             self.notify(sessions, device)?;
+        }
+        Ok(())
+    }
+
+    fn save_source(
+        &mut self,
+        sessions: &mut HashMap<WaylandClientId, WaylandClientSession>,
+        owner: Object,
+    ) -> Result<(), String> {
+        let Some(source) = self
+            .sources
+            .get(&owner)
+            .filter(|source| source.snapshot.is_none())
+        else {
+            return Ok(());
+        };
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return Ok(());
+        };
+        // A toolkit can destroy its old data source when it copies under the
+        // other input origin. Ask the old source for its data before sending
+        // the input that may replace it.
+        let mut snapshot = Snapshot::default();
+        let budget = Arc::new(StdMutex::new(MAX_CLIPBOARD_BYTES));
+        for mime in &source.mimes {
+            let Ok(permit) = self.reserve_transfer() else {
+                break;
+            };
+            let (reader, writer) = clipboard_pipe()?;
+            let (send, receive) = watch::channel(None);
+            Self::emit(
+                sessions,
+                owner,
+                GeneratedEvent::WlDataSourceSend {
+                    mime_type: Some(mime.clone()),
+                    fd: true,
+                },
+                &[writer],
+            )?;
+            let budget = budget.clone();
+            runtime.spawn(async move {
+                let _permit = permit;
+                if let Some(bytes) = read_snapshot(reader, &budget).await {
+                    let _ = send.send(Some(bytes));
+                }
+            });
+            snapshot.0.insert(mime.clone(), receive);
+        }
+        if !snapshot.0.is_empty() {
+            self.sources.get_mut(&owner).unwrap().snapshot = Some(snapshot);
         }
         Ok(())
     }
@@ -273,6 +344,7 @@ impl Clipboard {
         match self.private.get(&seat)? {
             Selection::App(owner) => self.sources.get(owner).map(|source| source.mimes.clone()),
             Selection::Console(formats) => Some(formats.keys().cloned().collect()),
+            Selection::Saved(snapshot) => Some(snapshot.0.keys().cloned().collect()),
         }
     }
     pub(super) fn write_private(
@@ -310,6 +382,9 @@ impl Clipboard {
             Some(Selection::Console(formats)) => {
                 Ok(formats.get(mime).cloned().map(ClipboardRead::Bytes))
             }
+            Some(Selection::Saved(snapshot)) => {
+                Ok(snapshot.0.get(mime).cloned().map(ClipboardRead::Saved))
+            }
             Some(Selection::App(owner))
                 if self
                     .sources
@@ -345,7 +420,7 @@ impl Clipboard {
         let object = (client, request.object_id);
         match request.hook_request.as_ref() {
             Some(GeneratedHookRequest::WlDataDeviceManagerCreateDataSource { id }) => {
-                if self.sources.len() >= 4096 {
+                if self.sources.len() + self.retired_human.len() >= 4096 {
                     return Err("clipboard source limit exceeded".into());
                 }
                 self.sources.insert(
@@ -354,6 +429,7 @@ impl Clipboard {
                         mimes: Vec::new(),
                         published: false,
                         actions: None,
+                        snapshot: None,
                     },
                 );
                 // Both connections use the client's object IDs. Allocate the
@@ -417,7 +493,10 @@ impl Clipboard {
                 Ok(true)
             }
             Some(GeneratedHookRequest::WlDataSourceDestroy) => {
-                self.sources.remove(&object);
+                let snapshot = self
+                    .sources
+                    .remove(&object)
+                    .and_then(|source| source.snapshot);
                 let seats = self
                     .private
                     .iter()
@@ -425,9 +504,23 @@ impl Clipboard {
                     .map(|(seat, _)| *seat)
                     .collect::<Vec<_>>();
                 for seat in seats {
-                    self.private.remove(&seat);
+                    if let Some(snapshot) = &snapshot {
+                        self.private
+                            .insert(seat, Selection::Saved(snapshot.clone()));
+                    } else {
+                        self.private.remove(&seat);
+                    }
                     self.notify_private(sessions, seat)?;
                 }
+                if let Some(snapshot) = snapshot
+                    && self.human.values().any(|owner| *owner == object)
+                {
+                    // Keep the upstream source until the compositor cancels
+                    // it. The client cannot reuse its ID until delete_id.
+                    self.retired_human.insert(object, snapshot);
+                    return Ok(true);
+                }
+                self.human.retain(|_, owner| *owner != object);
                 Ok(false)
             }
             Some(GeneratedHookRequest::WlDataDeviceSetSelection { source, .. }) => {
@@ -442,6 +535,11 @@ impl Clipboard {
                         self.publish_host_source(sessions, (client, *id))?;
                     }
                     Self::upstream(sessions, client, message.bytes.clone(), &[])?;
+                    if let Some(id) = source {
+                        self.human.insert(device.seat, (client, *id));
+                    } else {
+                        self.human.remove(&device.seat);
+                    }
                 } else {
                     let owner = source.map(|id| (client, id));
                     if owner.is_some_and(|owner| !self.sources.contains_key(&owner)) {
@@ -487,18 +585,7 @@ impl Clipboard {
                         )?;
                     }
                 } else if let Some(transfer) = self.open_private(sessions, seat, mime)? {
-                    let permit = match transfer {
-                        ClipboardRead::Bytes(_) => Some(self.reserve_transfer()?),
-                        ClipboardRead::Pipe(..) => None,
-                    };
-                    tokio::runtime::Handle::try_current()
-                        .map_err(|e| e.to_string())?
-                        .spawn(async move {
-                            let _permit = permit;
-                            let _ =
-                                tokio::time::timeout(TRANSFER_TIMEOUT, transfer.send(destination))
-                                    .await;
-                        });
+                    self.send_transfer(transfer, destination)?;
                 }
                 Ok(true)
             }
@@ -513,16 +600,61 @@ impl Clipboard {
             _ => Ok(false),
         }
     }
+
+    fn send_transfer(&self, transfer: ClipboardRead, destination: OwnedFd) -> Result<(), String> {
+        let permit = match transfer {
+            ClipboardRead::Bytes(_) | ClipboardRead::Saved(_) => Some(self.reserve_transfer()?),
+            ClipboardRead::Pipe(..) => None,
+        };
+        tokio::runtime::Handle::try_current()
+            .map_err(|e| e.to_string())?
+            .spawn(async move {
+                let _permit = permit;
+                let _ = tokio::time::timeout(TRANSFER_TIMEOUT, transfer.send(destination)).await;
+            });
+        Ok(())
+    }
+
     pub(super) fn host_event(
         &mut self,
         sessions: &mut HashMap<WaylandClientId, WaylandClientSession>,
         client: WaylandClientId,
         event: &DecodedWaylandEvent,
+        fds: &[OwnedFd],
     ) -> Result<bool, String> {
         if let Some(consumed) = self.drag_host_event(sessions, client, event)? {
             return Ok(consumed);
         }
+        let object = (client, event.object_id);
         match &event.generated_event {
+            GeneratedEvent::WlDataSourceSend { mime_type, .. }
+                if let Some(snapshot) = self.retired_human.get(&object) =>
+            {
+                if let Some(data) = mime_type.as_ref().and_then(|mime| snapshot.0.get(mime)) {
+                    let fd = fds.first().ok_or("clipboard send missing its FD")?;
+                    self.send_transfer(ClipboardRead::Saved(data.clone()), duplicate_fd(fd)?)?;
+                }
+                Ok(true)
+            }
+            GeneratedEvent::WlDataSourceCancelled => {
+                self.human.retain(|_, owner| *owner != object);
+                if self.retired_human.remove(&object).is_none() {
+                    return Ok(false);
+                }
+                Self::upstream(
+                    sessions,
+                    client,
+                    encode_u32_message(event.object_id, 1, &[]),
+                    &[],
+                )?;
+                if let Some(backend) = sessions
+                    .get_mut(&client)
+                    .and_then(|session| session.backend.as_mut())
+                {
+                    backend.retire_client_object(event.object_id);
+                }
+                Ok(true)
+            }
             GeneratedEvent::WlDataDeviceDataOffer { id } => {
                 if self.host_mimes.len() >= 4096 {
                     return Err("host clipboard offer limit exceeded".into());
@@ -596,6 +728,8 @@ impl Clipboard {
         self.drag_positions
             .retain(|_, (owner, _, _, _)| *owner != client);
         self.sources.retain(|(owner, _), _| *owner != client);
+        self.human.retain(|_, (owner, _)| *owner != client);
+        self.retired_human.retain(|(owner, _), _| *owner != client);
         self.devices.retain(|(owner, _), _| *owner != client);
         self.offers.retain(|(owner, _), _| *owner != client);
         self.host_mimes.retain(|(owner, _), _| *owner != client);
@@ -621,11 +755,19 @@ impl Drop for TransferCount {
 pub(super) enum ClipboardRead {
     Bytes(Arc<[u8]>),
     Pipe(OwnedFd, TransferCount),
+    Saved(SnapshotPart),
 }
 impl ClipboardRead {
     pub(super) async fn read(self) -> Result<Arc<[u8]>, String> {
         match self {
             Self::Bytes(bytes) => Ok(bytes),
+            Self::Saved(mut part) => {
+                let bytes = saved_bytes(&mut part).await?;
+                if bytes.len() > CONSOLE_CLIPBOARD_BYTES {
+                    return Err("console clipboard payload exceeds 1 MiB".into());
+                }
+                Ok(bytes)
+            }
             Self::Pipe(reader, _permit) => {
                 let reader = tokio::net::unix::pipe::Receiver::from_owned_fd(reader)
                     .map_err(|error| error.to_string())?;
@@ -650,7 +792,48 @@ impl ClipboardRead {
         match self {
             Self::Bytes(bytes) => write_clipboard(&clipboard_async_fd(destination)?, &bytes).await,
             Self::Pipe(reader, _permit) => pump_clipboard(reader, destination).await,
+            Self::Saved(mut part) => {
+                let bytes = saved_bytes(&mut part).await?;
+                write_clipboard(&clipboard_async_fd(destination)?, &bytes).await
+            }
         }
+    }
+}
+
+async fn saved_bytes(part: &mut SnapshotPart) -> Result<Arc<[u8]>, String> {
+    let bytes = part
+        .wait_for(Option::is_some)
+        .await
+        .map_err(|_| "clipboard source no longer has this format")?;
+    Ok(bytes.as_ref().unwrap().clone())
+}
+
+async fn read_snapshot(reader: OwnedFd, budget: &StdMutex<usize>) -> Option<Arc<[u8]>> {
+    let mut pipe = tokio::net::unix::pipe::Receiver::from_owned_fd(reader).ok()?;
+    let mut data = Vec::new();
+    let mut buffer = [0; 16 * 1024];
+    let success = tokio::time::timeout(TRANSFER_TIMEOUT, async {
+        loop {
+            let count = pipe.read(&mut buffer).await.ok()?;
+            if count == 0 {
+                return Some(());
+            }
+            {
+                let mut remaining = budget.lock().ok()?;
+                *remaining = remaining.checked_sub(count)?;
+            }
+            data.extend_from_slice(&buffer[..count]);
+        }
+    })
+    .await
+    .ok()
+    .flatten()
+    .is_some();
+    if success {
+        Some(data.into())
+    } else {
+        *budget.lock().ok()? += data.len();
+        None
     }
 }
 fn valid_mime(mime: &str) -> bool {
@@ -670,7 +853,7 @@ fn string_request(object: u32, opcode: u16, value: &str) -> Vec<u8> {
     );
     encode_u32_message(object, opcode, &payload)
 }
-fn clipboard_pipe() -> Result<(OwnedFd, OwnedFd), String> {
+pub(super) fn clipboard_pipe() -> Result<(OwnedFd, OwnedFd), String> {
     let mut fds = [-1; 2];
     if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
         return Err(std::io::Error::last_os_error().to_string());
@@ -712,7 +895,7 @@ async fn pump_clipboard(reader: OwnedFd, writer: OwnedFd) -> Result<(), String> 
             return Ok(());
         }
         total += n;
-        if total > 64 * 1024 * 1024 {
+        if total > MAX_CLIPBOARD_BYTES {
             return Err("clipboard transfer exceeded 64 MiB".into());
         }
         write_clipboard(&writer, &buffer[..n]).await?;
@@ -1105,7 +1288,16 @@ mod tests {
             },
         )?;
         assert_eq!(server.clipboard.origin(client, 7), Origin::Human);
-        let _ = next(&events);
+        let mut save = next(&events);
+        assert_eq!(decode_wayland_header(&save.bytes)?.object_id, 5);
+        let fd = save
+            .fds
+            .pop()
+            .ok_or("private selection was not saved before changing origin")?;
+        File::from(fd)
+            .write_all(b"saved private selection")
+            .map_err(|error| error.to_string())?;
+        assert_eq!(next(&events).bytes, encode_u32_message(4, 5, &[0]));
         request(&mut server, client, encode_u32_message(2, 0, &[7]), vec![])?;
         request(
             &mut server,
@@ -1128,6 +1320,11 @@ mod tests {
         );
         request(&mut server, client, encode_u32_message(5, 1, &[]), vec![])?;
         assert_eq!(next(&host).bytes, encode_u32_message(5, 1, &[]));
+        let saved = server
+            .clipboard
+            .open_private(&mut server.sessions, 7, "text/plain")?
+            .ok_or("destroying the app's private source cleared the private selection")?;
+        assert_eq!(&*saved.read().await?, b"saved private selection");
         let deletion = encode_u32_message(1, 1, &[5]);
         let event = server.prepare_backend_event(
             client,

@@ -2,7 +2,7 @@ use super::{
     Attachment, Backing, Buffer, Shm, WaylandWireMessage, XR24, display, display_format,
     find_generated_event_by_opcode, io_error, memfd, rewrite_wire_object_ids, wire,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Condvar};
 
 const SERVER_ID_START: u32 = 0xff00_0000;
@@ -70,6 +70,19 @@ impl Host {
         self.registry = Some(id);
     }
 
+    pub(super) fn bind_presentation_clock(
+        &mut self,
+        globals: &HashMap<u32, (String, u32)>,
+        before: &mut Vec<WaylandWireMessage>,
+    ) -> Result<(), String> {
+        self.factory("wp_presentation", 1, globals, before)?;
+        Ok(())
+    }
+
+    pub(super) fn is_presentation_clock(&self, id: u32) -> bool {
+        self.factories.get("wp_presentation") == Some(&id)
+    }
+
     fn application_id(&self, id: u32) -> Result<Option<u32>, String> {
         if id == 1 || id >= SERVER_ID_START {
             return Ok(Some(id));
@@ -87,6 +100,7 @@ impl Host {
         id: u32,
         opcode: u16,
         interfaces: &HashMap<u32, String>,
+        single_pixel_buffers: &HashSet<u32>,
     ) -> Result<bool, String> {
         if id == 1 && opcode == 1 && bytes.len() == 12 {
             let deleted = u32::from_ne_bytes(bytes[8..12].try_into().unwrap());
@@ -109,7 +123,7 @@ impl Host {
         let interface = interfaces
             .get(&application)
             .ok_or_else(|| format!("unknown Wayland event object {application}"))?;
-        if interface == "wl_buffer" && opcode == 0 {
+        if interface == "wl_buffer" && opcode == 0 && !single_pixel_buffers.contains(&application) {
             let Some(slots) = self.buffers.get_mut(&application) else {
                 return Ok(false);
             };
@@ -321,7 +335,7 @@ impl Host {
         }
         let registry = self
             .registry
-            .ok_or("no compositor registry for buffer allocation")?;
+            .ok_or("no compositor registry for a private binding")?;
         let name = globals
             .iter()
             .find_map(|(&name, (available, max))| {

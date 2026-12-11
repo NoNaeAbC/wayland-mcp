@@ -1,5 +1,6 @@
 use super::{End, io_error};
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::{Arc, Condvar};
 use std::time::{Duration, Instant};
 
 const NANOS_PER_SECOND: u64 = 1_000_000_000;
@@ -274,6 +275,7 @@ pub(super) struct Clock {
     last_probe: Option<u64>,
     samples: VecDeque<Sample>,
     translations: VecDeque<(i128, i128)>,
+    pub(super) changed: Arc<Condvar>,
 }
 
 struct Sample {
@@ -296,8 +298,15 @@ impl Clock {
         ) {
             return Err(format!("unsupported compositor presentation clock {clock}"));
         }
-        if *self.source.get_or_insert(clock) != clock {
-            return Err("compositor changed its presentation clock".into());
+        match self.source {
+            None => {
+                self.source = Some(clock);
+                self.changed.notify_all();
+            }
+            Some(source) if source != clock => {
+                return Err("compositor changed its presentation clock".into());
+            }
+            Some(_) => {}
         }
         Ok(())
     }
@@ -336,6 +345,41 @@ impl Clock {
             delay: local_elapsed.saturating_sub(remote_elapsed),
             offset,
         });
+        self.changed.notify_all();
+        Ok(())
+    }
+
+    pub(super) fn has_source(&self) -> bool {
+        self.source.is_some()
+    }
+
+    pub(super) fn deadline_ready(&self, end: End, now: u64) -> bool {
+        match end {
+            End::Application => self.best_sample(Some(now)).is_some(),
+            End::Compositor => self.has_source(),
+        }
+    }
+
+    pub(super) fn translate_deadline(
+        &self,
+        end: End,
+        now: u64,
+        bytes: &mut [u8],
+    ) -> Result<(), String> {
+        let word = |offset| u32::from_ne_bytes(bytes[offset..offset + 4].try_into().unwrap());
+        let seconds = u64::from(word(8)) << 32 | u64::from(word(12));
+        let nanos = u64::from(word(16));
+        let unit = i128::from(NANOS_PER_SECOND);
+        let timestamp = i128::from(seconds) * unit + i128::from(nanos);
+        // Deadline requests travel in the opposite direction to feedback,
+        // first from the application's clock to display-side CLOCK_MONOTONIC,
+        // then to the display compositor's presentation clock.
+        let translated = (timestamp - self.offset(end, Some(now))?)
+            .clamp(0, i128::from(u64::MAX) * unit + unit - 1);
+        let seconds = (translated / unit) as u64;
+        bytes[8..12].copy_from_slice(&((seconds >> 32) as u32).to_ne_bytes());
+        bytes[12..16].copy_from_slice(&(seconds as u32).to_ne_bytes());
+        bytes[16..20].copy_from_slice(&((translated % unit) as u32).to_ne_bytes());
         Ok(())
     }
 
@@ -380,13 +424,35 @@ impl Clock {
         {
             return Ok(*translated);
         }
-        let offset = match end {
+        if end == End::Compositor && self.source == Some(libc::CLOCK_MONOTONIC) {
+            return Ok(timestamp);
+        }
+        let translated = timestamp + self.offset(end, None)?;
+        if self.translations.len() == 64 {
+            self.translations.pop_front();
+        }
+        self.translations.push_back((timestamp, translated));
+        Ok(translated)
+    }
+
+    fn best_sample(&self, now: Option<u64>) -> Option<&Sample> {
+        self.samples
+            .iter()
+            .rev()
+            .filter(|sample| {
+                now.is_none_or(|now| now.saturating_sub(sample.received) < SAMPLE_LIFETIME_NS)
+            })
+            .min_by_key(|sample| sample.delay)
+    }
+
+    fn offset(&self, end: End, now: Option<u64>) -> Result<i128, String> {
+        Ok(match end {
             End::Compositor => {
                 let source = self
                     .source
                     .ok_or("missing compositor presentation clock ID")?;
                 if source == libc::CLOCK_MONOTONIC {
-                    return Ok(timestamp);
+                    return Ok(0);
                 }
                 let before = monotonic()?;
                 let clock = clock_time(source)?;
@@ -394,20 +460,11 @@ impl Clock {
                 i128::from(before.midpoint(after)) - i128::from(clock)
             }
             End::Application => {
-                self.samples
-                    .iter()
-                    .rev()
-                    .min_by_key(|sample| sample.delay)
+                self.best_sample(now)
                     .ok_or("missing SSH Wayland presentation clock sample")?
                     .offset
             }
-        };
-        let translated = timestamp + offset;
-        if self.translations.len() == 64 {
-            self.translations.pop_front();
-        }
-        self.translations.push_back((timestamp, translated));
-        Ok(translated)
+        })
     }
 }
 

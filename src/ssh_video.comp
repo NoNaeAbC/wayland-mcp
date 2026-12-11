@@ -113,6 +113,10 @@ uint packBytes(uvec4 value) {
     return value.x | (value.y << 8u) | (value.z << 16u) | (value.w << 24u);
 }
 
+uint packP010(uvec2 value) {
+    return (value.x << 6u) | (value.y << 22u);
+}
+
 void updateAlpha(uint topIndex, uint bottomIndex, uint top, uint bottom) {
     uint flags = top != 0xffffffffu || bottom != 0xffffffffu ? 1u : 0u;
     if ((FRAME_MODE & COMPARE_ALPHA) == 0u ||
@@ -203,7 +207,10 @@ void main() {
     bool alphaOnly = (FRAME_MODE & ALPHA_ONLY) != 0u;
     bool collectAlpha = (FRAME_MODE & COLLECT_ALPHA) != 0u;
     bool updateMask = alphaOnly || collectAlpha;
-    uvec2 origin = p * block * uvec2(nv12 ? 2u : 1u, 1u);
+    // Collecting four alpha bytes at a time gives each invocation its own
+    // packed mask words, regardless of the color plane's sample depth.
+    bool packedRows = nv12 || (FRAME_CHROMA == 420u && collectAlpha);
+    uvec2 origin = p * block * uvec2(packedRows ? 2u : 1u, 1u);
     bool inside = origin.x < opts.codedWidth && origin.y < opts.codedHeight;
     if (updateMask) {
         if (gl_LocalInvocationIndex == 0u) {
@@ -215,7 +222,7 @@ void main() {
     }
     float full = float((1u << FRAME_DEPTH) - 1u);
     float center = float(1u << (FRAME_DEPTH - 1u));
-    if (nv12) {
+    if (packedRows) {
         if (inside) {
             uvec4 top = uvec4(0u), bottom = uvec4(0u), uv = uvec4(0u);
             uvec4 alphaTop = uvec4(0u), alphaBottom = uvec4(0u);
@@ -248,9 +255,19 @@ void main() {
                 updateAlpha(topIndex, bottomIndex, packBytes(alphaTop), packBytes(alphaBottom));
                 alphaFrame.words[chromaIndex / 4u] = 0x80808080u;
             }
-            outputFrame.pixel[topIndex] = packedTop;
-            outputFrame.pixel[bottomIndex] = packedBottom;
-            outputFrame.pixel[chromaIndex / 4u] = packBytes(uv);
+            if (nv12) {
+                outputFrame.pixel[topIndex] = packedTop;
+                outputFrame.pixel[bottomIndex] = packedBottom;
+                outputFrame.pixel[chromaIndex / 4u] = packBytes(uv);
+            } else {
+                outputFrame.pixel[first / 2u] = packP010(top.xy);
+                outputFrame.pixel[first / 2u + 1u] = packP010(top.zw);
+                uint second = first + opts.codedWidth;
+                outputFrame.pixel[second / 2u] = packP010(bottom.xy);
+                outputFrame.pixel[second / 2u + 1u] = packP010(bottom.zw);
+                outputFrame.pixel[chromaIndex / 2u] = packP010(uv.xy);
+                outputFrame.pixel[chromaIndex / 2u + 1u] = packP010(uv.zw);
+            }
         }
         if (updateMask) {
             barrier();
@@ -266,10 +283,10 @@ void main() {
         uint index = origin.y * opts.codedWidth + origin.x;
         uint second = index + opts.codedWidth;
         uvec4 y = uvec4(roundEven(vec4(colors[0].y, colors[1].y, colors[2].y, colors[3].y) * full));
-        outputFrame.pixel[index / 2u] = (y.x << 6u) | (y.y << 22u);
-        outputFrame.pixel[second / 2u] = (y.z << 6u) | (y.w << 22u);
+        outputFrame.pixel[index / 2u] = packP010(y.xy);
+        outputFrame.pixel[second / 2u] = packP010(y.zw);
         uint chromaIndex = (opts.codedWidth * opts.codedHeight + p.y * opts.codedWidth + origin.x) / 2u;
-        outputFrame.pixel[chromaIndex] = (uv.x << 6u) | (uv.y << 22u);
+        outputFrame.pixel[chromaIndex] = packP010(uv);
         return;
     }
     for (uint j = 0; j < block.y; ++j) {
